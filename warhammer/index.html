@@ -102,6 +102,7 @@
     <div id="ending-title"></div>
     <div id="ending-text"></div>
     <div class="ending-btns">
+      <button class="title-btn" id="btn-epilogue" hidden>后日谈 · Dvd</button>
       <button class="title-btn" id="btn-restart">回到标题</button>
     </div>
   </div>
@@ -109,7 +110,7 @@
   <!-- Title screen -->
   <div id="title-screen">
     <div class="title-deco"></div>
-    <div id="title-tag">WARHAMMER CLUB VISUAL NOVEL</div>
+    <div class="title-tag">WARHAMMER CLUB VISUAL NOVEL</div>
     <div id="title-main">达米拉多战锤俱乐部</div>
     <div id="title-sub">战 火 与 羁 绊</div>
     <div class="title-btns">
@@ -117,70 +118,48 @@
       <button class="title-btn" id="btn-continue" style="display:none">继续游戏</button>
       <button class="title-btn" id="btn-about">关于</button>
     </div>
-    <div id="title-tag" style="margin-top:20px">点击屏幕推进剧情 · 选择影响结局</div>
-    <div id="title-tag" style="margin-top:6px;font-size:11px;color:var(--gold-d)">本作基于牢K作品扩展</div>
+    <div class="title-tag" style="margin-top:20px">点击屏幕推进剧情 · 选择影响结局</div>
+    <div class="title-tag" style="margin-top:6px;font-size:11px;color:var(--gold-d)">本作基于牢K作品扩展</div>
     <div id="version-banner">
       <span class="version-dot"></span>
-      <span>v2.3 更新：新增第三章 · 随机事件扩充</span>
+      <span>v2.4 更新：第四章 · 城市大奖赛</span>
     </div>
   </div>
 
   <!-- Shop overlay -->
-  <div id="shop-overlay">
+  <div id="shop-overlay" inert>
     <div id="shop-panel">
       <div id="shop-header">
         <span id="shop-title">🛒 达米拉多模型商城</span>
-        <span id="shop-close">✕</span>
+        <span id="shop-balance" aria-live="polite"></span>
+        <button type="button" id="shop-close" aria-label="关闭商城">✕</button>
       </div>
-      <div id="shop-subtitle">海底负责统一订货，选择你想要的商品吧</div>
+      <div id="shop-subtitle">点击商品购买一件，按标价扣除游戏资金。</div>
+      <button class="title-btn" id="shop-signup" hidden></button>
       <div id="shop-grid">
-        <div class="shop-item" data-product="星际战士战团包">
-          <div class="shop-item-icon">⚔️</div>
-          <div class="shop-item-name">星际战士战团包</div>
-          <div class="shop-item-price">¥380</div>
-        </div>
-        <div class="shop-item" data-product="兽人暴徒小队">
-          <div class="shop-item-icon">💚</div>
-          <div class="shop-item-name">兽人暴徒小队</div>
-          <div class="shop-item-price">¥320</div>
-        </div>
-        <div class="shop-item" data-product="涂装工具豪华套">
-          <div class="shop-item-icon">🎨</div>
-          <div class="shop-item-name">涂装工具豪华套</div>
-          <div class="shop-item-price">¥260</div>
-        </div>
-        <div class="shop-item" data-product="骰子塔+骰子组">
-          <div class="shop-item-icon">🎲</div>
-          <div class="shop-item-name">骰子塔 + 骰子组</div>
-          <div class="shop-item-price">¥160</div>
-        </div>
-        <div class="shop-item" data-product="星球废墟地形包">
-          <div class="shop-item-icon">🏚️</div>
-          <div class="shop-item-name">星球废墟地形包</div>
-          <div class="shop-item-price">¥450</div>
-        </div>
-        <div class="shop-item" data-product="血碗兽人球队">
-          <div class="shop-item-icon">🏈</div>
-          <div class="shop-item-name">血碗兽人球队</div>
-          <div class="shop-item-price">¥360</div>
-        </div>
+        <button type="button" class="shop-item" data-product="星际战士战团包" data-price="380"><span class="shop-item-icon">⚔️</span></button>
+        <button type="button" class="shop-item" data-product="兽人暴徒小队" data-price="320"><span class="shop-item-icon">💚</span></button>
+        <button type="button" class="shop-item" data-product="涂装工具豪华套" data-price="260"><span class="shop-item-icon">🎨</span></button>
+        <button type="button" class="shop-item" data-product="骰子塔+骰子组" data-price="160"><span class="shop-item-icon">🎲</span></button>
+        <button type="button" class="shop-item" data-product="星球废墟地形包" data-price="450"><span class="shop-item-icon">🏚️</span></button>
+        <button type="button" class="shop-item" data-product="血碗兽人球队" data-price="360"><span class="shop-item-icon">🏈</span></button>
       </div>
-      <div id="shop-footer">模型均为正版 · 下单后微信联系海底 · 到店自提</div>
+      <div id="shop-footer">海底负责统一订货 · 到店自提</div>
     </div>
   </div>
 
   <!-- QR code modal -->
-  <div id="qrcode-modal">
+  <div id="qrcode-modal" inert>
     <div id="qrcode-panel">
-      <div id="qrcode-close">✕</div>
-      <div id="qrcode-title">📋 下单成功</div>
-      <div id="qrcode-product"></div>
+      <button type="button" id="qrcode-close" aria-label="关闭购买回执">✕</button>
+      <div id="qrcode-title">📋 购买成功</div>
+      <div id="qrcode-product" aria-live="polite"></div>
       <div id="qrcode-body">
         <div id="qrcode-area">
           <img id="qrcode-img" src="./请微信找海底.png" alt="微信二维码" style="width:140px;height:140px;border-radius:4px;object-fit:contain">
         </div>
         <div id="qrcode-tip">
-          <div>请微信扫描左侧二维码找海底</div>
+          <div>请用微信扫码联系海底</div>
           <div style="font-size:12px;color:var(--dim);margin-top:4px">或搜索微信号：<strong style="color:var(--gold-l);letter-spacing:1px">??????充值后解锁</strong></div>
         </div>
       </div>
@@ -242,7 +221,7 @@
     <div id="worship-panel">
       <div id="worship-idol">🗿</div>
       <div id="worship-title">供奉骰神</div>
-      <div id="worship-desc">俱乐部角落里那个丑丑的小雕像。<br>据说每日朝拜，可获一点计谋（CP），用于重投任何骰子结果。</div>
+      <div id="worship-desc">俱乐部角落里那个丑丑的小雕像。<br>每天可朝拜一次，消耗 1 点体力，获得 1 点计谋（CP）和一次当日重投。</div>
       <div id="worship-status">今日尚未朝拜</div>
       <div id="worship-btns">
         <button class="title-btn primary" id="worship-do-btn">💫 朝拜</button>
@@ -302,6 +281,7 @@
 
 <script src="js/portraits.js"></script>
 <script src="js/scenes.js"></script>
+<script src="js/chapter4.js"></script>
 <script src="js/game.js"></script>
 </body>
 </html>

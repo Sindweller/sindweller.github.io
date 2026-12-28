@@ -17,7 +17,7 @@ const State = {
   autoMode:false,
   skipMode:false,
   autoOvertime:false, // 每日加班快进：工作日默认加班、不去锤店
-  __autoOtBusy:false,
+  hasNamed:false,
   typing:false,
   currentText:'',
   textIndex:0,
@@ -63,13 +63,16 @@ const State = {
   // === Chapter 2 additions ===
   chapterTwoStarted:false,
   money:0,                   // 资金
+  purchases:{},              // 商城商品名 → 已购件数
   addiction:0,               // 锤瘾
   dayOfWeek:1,               // 1=周一 … 7=周日
+  isHoliday:false,           // 剧情日历明确标注的假日，普通周日不算
   chargeCount:0,             // 累计"冲锋结果12"次数 → 恐虐
   moraleCount:0,             // 累计"士气结果2"次数 → 大角鼠
   heresyCount:0,             // 累计"离经叛道发言"次数 → 大角鼠
   dailyReroll:0,             // 骰神朝拜后获得，每日可重投
   npcMetToday:{haidi:false, duorou:false, ligong:false, shalaxi:false},
+  revisitingPosters:false,
   ateToday:false,
   battleToday:false,
   eventToday:false,
@@ -89,6 +92,9 @@ const State = {
   chapter3Ending:null,       // 1~5
   leagueQualified:false,
   mysteriousRing:false,
+  gpRole:'player',           // player | staff | playOn | withdraw
+  gpResults:[],              // 大奖赛每轮掷骰即落盘，读档不能改掷
+  chapter4Ending:null,
   __busyNpcName:null
 };
 
@@ -116,6 +122,60 @@ const Chars = {
 ======================================== */
 const $ = id => document.getElementById(id);
 let currentSceneId = null;
+let sceneVersion = 0;
+let autoTimer = null;
+let waitingForModal = false;
+const modalIds = ['shop-overlay', 'qrcode-modal', 'worship-modal', 'race-modal',
+  'qte-modal', 'yao-image-modal', 'ligong-image-modal', 'kids-image-modal'];
+
+// 同一场景也可能重入。上一页排队的回调不能修改新一页或标题画面。
+function afterScene(fn, delay){
+  const version = sceneVersion;
+  return setTimeout(()=>{ if(version === sceneVersion) fn(); }, delay);
+}
+
+function leaveScene(){
+  sceneVersion++;
+  clearTimeout(autoTimer);
+  clearInterval(State.typeTimer);
+  State.typing = false;
+  waitingForModal = false;
+  __pendingChoices = null;
+  $('fade-overlay').classList.remove('show');
+  $('scene-label').classList.remove('show');
+  $('choices-layer').classList.remove('show');
+  $('choices-layer').innerHTML = '';
+}
+
+function goToScene(id, delay=400){
+  if($('fade-overlay').classList.contains('show')) return;
+  $('fade-overlay').classList.add('show');
+  // 加班每 450ms 切一次场景，连续淡出会使画面一直黑屏。
+  afterScene(()=>renderScene(id), State.autoOvertime ? 0 : delay);
+}
+
+function canAdvance(){
+  return !waitingForModal && !modalIds.some(id=>$(id).classList.contains('show'))
+    && $('title-screen').classList.contains('hidden')
+    && $('name-input-screen').classList.contains('hidden')
+    && !$('ending-screen').classList.contains('show')
+    && !$('fade-overlay').classList.contains('show');
+}
+
+function scheduleAutoAdvance(){
+  clearTimeout(autoTimer);
+  if(State.autoMode && !State.typing && canAdvance() && $('dialogue-box').classList.contains('show')){
+    autoTimer = afterScene(advance, 1500);
+  }
+}
+
+function setAutoMode(on){
+  State.autoMode = on;
+  const btn = $('btn-auto');
+  btn.style.color = on ? 'var(--gold-l)' : '';
+  btn.style.borderColor = on ? 'var(--gold-d)' : '';
+  scheduleAutoAdvance();
+}
 
 function setBg(name){
   const layer = $('bg-layer');
@@ -154,48 +214,47 @@ function showSceneLabel(label, sub){
   const el = $('scene-label');
   el.innerHTML = label + (sub?'<small>'+sub+'</small>':'');
   el.classList.add('show');
-  setTimeout(()=>el.classList.remove('show'), 2200);
+  afterScene(()=>el.classList.remove('show'), 2200);
 }
 
-function typewriter(text, cb){
+function typewriter(text){
   State.currentText = text;
-  State.textIndex = 0;
   State.typing = true;
-  $('dialogue-text').innerHTML = '';
-  clearInterval(State.typeTimer);
-  let i=0;
+  const el = $('dialogue-text');
+  el.textContent = '';
+  el.scrollTop = 0;
+  let i = 0;
   State.typeTimer = setInterval(()=>{
     if(i < text.length){
-      const ch = text[i];
-      if(ch==='\n'){
-        $('dialogue-text').innerHTML += '<br>';
-      } else {
-        $('dialogue-text').innerHTML += ch;
-      }
-      i++;
+      el.textContent = text.slice(0, ++i);
     } else {
-      clearInterval(State.typeTimer);
-      State.typing = false;
-      $('dialogue-text').innerHTML += '<span class="cursor-blink">▼</span>';
-      if(cb) cb();
+      skipTypewriter();
     }
   }, 28);
 }
 
 function skipTypewriter(){
-  if(State.typing){
-    clearInterval(State.typeTimer);
-    State.typing = false;
-    $('dialogue-text').innerHTML = State.currentText.replace(/\n/g,'<br>') + '<span class="cursor-blink">▼</span>';
-    return true;
-  }
-  return false;
+  if(!State.typing) return false;
+  clearInterval(State.typeTimer);
+  State.typing = false;
+  const el = $('dialogue-text');
+  el.textContent = State.currentText;
+  const cursor = document.createElement('span');
+  cursor.className = 'cursor-blink';
+  cursor.textContent = '▼';
+  el.appendChild(cursor);
+  scheduleAutoAdvance();
+  return true;
 }
 
-function renderScene(id){
+function renderScene(id, restoring=false){
   const sc = Scenes[id];
   if(!sc) return;
+  leaveScene();
   currentSceneId = id;
+  $('game').classList.toggle('grand-prix', sc.gpDay != null || !!sc.epilogue);
+  // 进入戒指剧情后资金已经判定，不允许再从顶栏花掉这笔钱。
+  $('btn-shop').disabled = id === 'p3_end_precious' || !!sc.type || sc.gpDay != null;
 
   // Apply scene-level flags (e.g. chapterOneDone at p1_19)
   if(sc.flags){
@@ -205,12 +264,14 @@ function renderScene(id){
   }
 
   // Apply scene-level state effects (Chapter 2)
-  applySceneEffects(sc);
+  // 存档中的好感已包含该场景奖励，读档不能把李工从 14 再加到 15。
+  if(!restoring) applySceneEffects(sc);
 
   // onEnter callback: run before any text/choices render
-  if(sc.onEnter && typeof window[sc.onEnter] === 'function'){
+  if(!restoring && sc.onEnter && typeof window[sc.onEnter] === 'function'){
     try{ window[sc.onEnter](); }catch(e){ console.error(e); }
   }
+  if(sc.gpDay != null) setGrandPrixDay(sc.gpDay);
 
   // Resolve dynamic text / choices for this render
   const scText = sc.textFn ? sc.textFn(State) : (sc.text || '');
@@ -221,25 +282,23 @@ function renderScene(id){
 
   // Random encounter check at choice points
   // 触发条件：第一章已完成 + 未选路线 + 不在小剧场返回途中 + 非第二章日常循环内
-  if(scChoices && State.chapterOneDone && State.route === null && !State.randomReturnTo && !id.startsWith('p2_') && !id.startsWith('p3_') && !id.startsWith('p4_')){
+  if(scChoices && State.chapterOneDone && State.route === null && !State.randomReturnTo && !/^p[2-5]_/.test(id)){
     const reScene = grabRandomEncounter();
     if(reScene){
       State.randomReturnTo = id;
-      $('fade-overlay').classList.add('show');
-      setTimeout(()=>{
-        renderScene(reScene);
-        $('fade-overlay').classList.remove('show');
-      }, 400);
+      goToScene(reScene);
       return;
     }
   }
+
+  // 选项页也有已结算的报名、日历和奖励。渲染完成前同步落盘。
+  if(!restoring && (!sc.type || sc.epilogue)) saveGame();
 
   // Choices: 如果场景同时有 text，先显示 text，等用户点击后再显示 choices（在 advance() 里处理）
   // 如果场景只有 choices 没有 text，则直接显示选项
   if(scChoices && !scText){
     __pendingChoices = scChoices;
     showChoices(scChoices);
-    scheduleAutoOvertime();
     return;
   }
 
@@ -277,65 +336,43 @@ function renderScene(id){
   // Dialogue
   $('dialogue-box').classList.add('show');
 
-  // Yao image popup
-  if(sc.showYaoImage){
-    setTimeout(()=>{
-      $('yao-image-modal').classList.add('show');
+  // 弹窗预告期间也不能抢先翻页。旧存档中已结算的涂装不可再领。
+  const paint = sc.qte && !State.modelQuality;
+  if(sc.showYaoImage || sc.showKidsImage || paint){
+    waitingForModal = true;
+    afterScene(()=>{
+      waitingForModal = false;
+      if(paint) openPaintQTE();
+      else $(sc.showYaoImage ? 'yao-image-modal' : 'kids-image-modal').classList.add('show');
     }, 800);
   }
 
-  // Kids image popup
-  if(sc.showKidsImage){
-    setTimeout(()=>{
-      $('kids-image-modal').classList.add('show');
-    }, 800);
-  }
-
-  // QTE (涂装读条)
-  if(sc.qte){
-    setTimeout(()=>{
-      openPaintQTE();
-    }, 800);
-  }
-
-  // Name input prompt (P1-2) — do NOT auto-popup; wait for user click in advance()
-
-  // Cache resolved choices for advance()
   __pendingChoices = scChoices || null;
-
-  // Typewriter
-  setTimeout(()=>{
-    let txt = (scText || '').replace(/{name}/g, State.player);
-    // Support state placeholders like {money}, {week}, {day}, {addiction}, {dayName}
-    txt = txt.replace(/\{money\}/g, State.money)
+  const txt = scText.replace(/\{money\}/g, State.money)
              .replace(/\{week\}/g, State.week)
              .replace(/\{day\}/g, State.day)
              .replace(/\{addiction\}/g, State.addiction)
              .replace(/\{dayName\}/g, weekdayName(State.dayOfWeek))
              .replace(/\{energy\}/g, State.energy)
-             .replace(/\{maxEnergy\}/g, State.maxEnergy);
-    typewriter(txt, ()=>{
-      if(State.autoMode){
-        setTimeout(advance, 1500);
-      }
-      // 每日加班快进：打字结束后自动选加班/回家
-      scheduleAutoOvertime();
-    });
-  }, 300);
+             .replace(/\{maxEnergy\}/g, State.maxEnergy)
+             .replace(/\{name\}/g, ()=>State.player);
+  typewriter(txt);
 }
 
 /* Chapter 2: scene effects & helpers ------------------------------- */
 let __pendingChoices = null;
 
 function applySceneEffects(sc){
-  if(typeof sc.money === 'number' && sc.money !== 0){
-    State.money += sc.money;
-    showMoneyPopup(sc.money);
+  const money = typeof sc.money === 'function' ? sc.money(State) : sc.money;
+  if(money){
+    State.money += money;
+    showMoneyPopup(money);
     updateHUD();
   }
   if(typeof sc.addiction === 'number' && sc.addiction !== 0){
     State.addiction += sc.addiction;
     showAttributePopup('addiction', sc.addiction);
+    updateHUD();
   }
   if(typeof sc.energyDelta === 'number' && sc.energyDelta !== 0){
     State.energy = Math.max(0, Math.min(State.maxEnergy, State.energy + sc.energyDelta));
@@ -371,24 +408,29 @@ function showMoneyPopup(val){
 
 function showChoices(choices){
   $('dialogue-box').classList.remove('show');
+  $('scene-label').classList.remove('show');
+  $('affinity-popup').classList.remove('show');
   const layer = $('choices-layer');
   layer.innerHTML = '';
+  layer.scrollTop = 0;
   choices.forEach((c, i)=>{
     const btn = document.createElement('div');
     btn.className = 'choice-btn';
     btn.innerHTML = c.text + (c.hint?'<br><span style="font-size:12px;color:var(--dim);margin-top:4px;display:block">'+c.hint+'</span>':'');
     btn.onclick = (e)=>{
       e.stopPropagation();
+      if(!layer.classList.contains('show')) return;
       makeChoice(c);
     };
     layer.appendChild(btn);
   });
-  setTimeout(()=>layer.classList.add('show'), 200);
+  afterScene(()=>layer.classList.add('show'), 200);
 }
 
 function makeChoice(choice){
+  if(!canAdvance() || (choice.enabledIf && !choice.enabledIf(State))) return;
   $('choices-layer').classList.remove('show');
-  setTimeout(()=>$('choices-layer').innerHTML='', 300);
+  afterScene(()=>$('choices-layer').innerHTML='', 300);
 
   // Apply affinity
   if(choice.affinity){
@@ -438,6 +480,7 @@ function makeChoice(choice){
   }
   if(typeof choice.addiction === 'number' && choice.addiction !== 0){
     State.addiction += choice.addiction; showAttributePopup('addiction', choice.addiction);
+    updateHUD();
   }
   if(typeof choice.energyDelta === 'number' && choice.energyDelta !== 0){
     State.energy = Math.max(0, Math.min(State.maxEnergy, State.energy + choice.energyDelta));
@@ -480,7 +523,7 @@ function makeChoice(choice){
   if(choice.autoReturn && State.randomReturnTo){
     const returnTo = State.randomReturnTo;
     State.randomReturnTo = null;
-    setTimeout(()=>renderScene(returnTo), 400);
+    goToScene(returnTo);
     return;
   }
 
@@ -488,7 +531,7 @@ function makeChoice(choice){
   let nextId = choice.next;
   if(!nextId && choice.nextFn){ nextId = choice.nextFn(State); }
   if(nextId){
-    setTimeout(()=>renderScene(nextId), 400);
+    goToScene(nextId);
   }
 }
 
@@ -498,24 +541,25 @@ function handleAction(action, choice){
   switch(action){
     case 'openWorship':
       openWorshipModal();
-      if(nextId) setTimeout(()=>renderScene(nextId), 300);
+      if(nextId) goToScene(nextId, 300);
       break;
     case 'openShop':
-      $('shop-overlay').classList.add('show');
-      if(nextId) setTimeout(()=>renderScene(nextId), 300);
+      if(nextId) renderScene(nextId);
+      openShop();
       break;
     case 'signupRace':
-      if(State.money >= 200 && !State.storeRaceEnrolled){
-        State.money -= 200; State.storeRaceEnrolled = true;
-        showMoneyPopup(-200); updateHUD();
-      }
-      if(nextId) setTimeout(()=>renderScene(nextId), 300);
+      if(!canSignUpForRace(State)) return;
+      State.money -= STORE_RACE_FEE;
+      State.storeRaceEnrolled = true;
+      showMoneyPopup(-STORE_RACE_FEE);
+      updateHUD();
+      if(nextId) goToScene(nextId, 300);
       break;
     case 'nextDay':
       // Called from P2-9-5 结算
       endDay();
       const target = getNextDaySceneId();
-      setTimeout(()=>renderScene(target), 400);
+      goToScene(target);
       break;
     case 'dailyEvent':
       startDailyEvent();
@@ -523,12 +567,15 @@ function handleAction(action, choice){
     case 'storeRace':
       runStoreRace();
       break;
+    case 'grandPrix':
+      openStoreRaceModal('grandPrix', choice);
+      break;
     case 'moraleCheck':
       runMoraleCheck(choice);
       break;
     case 'buyMysteriousRing':
       buyMysteriousRing();
-      if(nextId) setTimeout(()=>renderScene(nextId), 400);
+      if(nextId) goToScene(nextId);
       break;
     case 'finishExpoDay':
       finishExpoDay();
@@ -539,14 +586,23 @@ function handleAction(action, choice){
         try{ window[action](); }catch(e){ console.error(e); }
         return;
       }
-      if(nextId) setTimeout(()=>renderScene(nextId), 400);
+      if(nextId) goToScene(nextId);
   }
 }
 
 /* Chapter 2: day/week logic ------------------------------- */
+function resetDailyBonuses(isHoliday=false){
+  State.isHoliday = isHoliday;
+  State.worshipedToday = false;
+  State.dailyReroll = 0;
+}
+
 function endDay(){
-  State.addiction += 1;
-  showAttributePopup('addiction', 1);
+  // 加班页已经在进入时结算锤瘾，睡觉时仅补算进店的那一天。
+  if(!Scenes[currentSceneId]?.addiction){
+    State.addiction += 1;
+    showAttributePopup('addiction', 1);
+  }
   // Blessings check (only trigger cutscene once each)
   const blessings = [];
   if(!State.cutsceneShown.khorne && !State.khorneBlessed && State.chargeCount >= 3) blessings.push('khorne');
@@ -564,8 +620,7 @@ function endDay(){
     State.week += 1;
   }
   // Reset per-day flags & energy
-  State.worshipedToday = false;
-  State.dailyReroll = 0;
+  resetDailyBonuses();
   State.npcMetToday = {haidi:false, duorou:false, ligong:false, shalaxi:false};
   State.ateToday = false;
   State.battleToday = false;
@@ -632,10 +687,32 @@ function getNextDaySceneId(){
   return 'p2_9_6';
 }
 
-/* Chapter 2: store race ------------------------------- */
+// 大奖赛的两天不走日常结算，否则八月第四周周日会再次触发店赛。
+function setGrandPrixDay(day){
+  const date = 27 + day; // 第四周周六赛前夜 → 周日 → 调休周一
+  if(State.month !== 'august' || State.day !== date){
+    State.month = 'august';
+    State.day = date;
+    State.week = day === 2 ? 5 : 4;
+    State.dayOfWeek = day === 2 ? 1 : 6 + day;
+    resetDailyBonuses(day === 2);
+    State.energy = State.maxEnergy = day === 1 ? 3 : 2;
+  }
+  updateHUD();
+}
+
+function recordGrandPrixBye(){
+  // 只有坚持参赛的玩家拿轮空胜，退赛或回溯不占用第四轮。
+  if(State.gpResults.length === 3) State.gpResults.push({bye:true, won:true, diff:0});
+}
+
+/* 店赛与大奖赛共用掷骰界面，赛程、重投规则、存档和结算独立。 */
 // 简单 QTE 版店赛：3 轮瑞士轮，玩家亲自掷骰，可用 CP 重投一颗骰子
 const Race = {
-  round:0,               // 0=未开始, 1..3=当前轮次, 4=已结束
+  round:0,
+  lastRound:3,
+  gpMatch:null,
+  rolling:false,
   myDice:[0,0],          // 玩家 2d6
   oppDice:[0,0],         // 对手 2d6
   myBonus:0,             // 属性加成
@@ -643,15 +720,21 @@ const Race = {
   myLocked:[false,false],// 骰子是否已确认（不能再重投）
   total:0,               // 累计有效分差
   wins:0,                // 胜场（平局不计）
-  mode:'july',           // 'july' | 'august'
+  mode:'july',           // 'july' | 'august' | 'grandPrix'
   rolled:false,          // 本轮玩家已掷
   oppRolled:false,       // 本轮对手已掷
   opponents:['李工','海底','多肉']
 };
 
-function openStoreRaceModal(mode){
+// 店赛可以花 CP 重投，必须连同开赛时的加成和已锁定的骰子一起恢复。
+const storeRaceFields = ['round','total','wins','rolled','myDice','oppDice','myBonus','oppBonus','myLocked'];
+
+function openStoreRaceModal(mode, gpMatch=null, savedRound=null){
   Race.mode = mode || (State.month === 'august' ? 'august' : 'july');
-  Race.round = 1;
+  Race.gpMatch = gpMatch;
+  Race.lastRound = gpMatch ? gpMatch.last : 3;
+  Race.round = gpMatch ? Math.max(gpMatch.first, Math.min(gpMatch.last, State.gpResults.length)) : 1;
+  Race.rolling = false;
   Race.total = 0;
   Race.wins = 0;
   Race.rolled = false;
@@ -662,13 +745,40 @@ function openStoreRaceModal(mode){
   Race.myBonus = Math.min(6, Math.floor(State.intellect/2) + Math.floor(State.luck/3) + Math.floor(State.paintSkill/3));
   Race.oppBonus = 0;
   $('race-log').innerHTML = '';
+  if(savedRound){
+    for(const field of storeRaceFields) Race[field] = savedRound[field];
+    Race.oppRolled = Race.rolled;
+    logRace('店赛进度已恢复，已结算 ' + (Race.round-1) + ' 轮，获胜 ' + Race.wins + ' 轮。');
+  } else if(gpMatch){
+    const previous = State.gpResults.slice(0, Race.round - 1);
+    Race.wins = previous.filter(r=>r.won).length;
+    Race.total = previous.reduce((sum,r)=>sum+r.diff, 0);
+    if(previous.length) logRace('此前战绩：' + Race.wins + ' 胜 ' + (previous.length - Race.wins) + ' 负' + (previous.some(r=>r.bye) ? '（含轮空）' : ''));
+    const saved = State.gpResults[Race.round-1];
+    if(saved){
+      Race.myDice = saved.myDice;
+      Race.oppDice = saved.oppDice;
+      Race.myBonus = saved.myBonus;
+      Race.oppBonus = saved.oppBonus;
+      Race.rolled = Race.oppRolled = true;
+      logRace('已恢复第 ' + Race.round + ' 轮掷骰，结果已锁定。');
+    }
+  }
+  $('race-title').textContent = gpMatch ? '🎲 城市大奖赛' : '🎲 达米拉多店赛 · 瑞士轮';
   $('race-modal').classList.add('show');
   updateRaceUI();
+  if(!gpMatch && !savedRound) saveGame();
+}
+
+function raceOpponent(round){
+  if(!Race.gpMatch) return Race.opponents[round-1];
+  return Race.gpMatch.opponent || (round === 1 ? '首轮抽签选手' : '同战绩选手');
 }
 
 function updateRaceUI(){
-  $('race-round').textContent = '第 ' + Math.min(3, Race.round) + ' / 3 轮';
-  $('race-opp-name').textContent = Race.opponents[(Race.round-1)%Race.opponents.length];
+  const round = Math.min(Race.lastRound, Race.round);
+  $('race-round').textContent = '第 ' + round + ' / ' + (Race.gpMatch ? 5 : 3) + ' 轮';
+  $('race-opp-name').textContent = raceOpponent(round);
   const my1=$('race-die-my1'), my2=$('race-die-my2');
   const op1=$('race-die-op1'), op2=$('race-die-op2');
   my1.textContent = Race.myDice[0]||'?';
@@ -683,36 +793,42 @@ function updateRaceUI(){
   const opSum = Race.oppRolled ? (Race.oppDice[0]+Race.oppDice[1]+Race.oppBonus) : '-';
   $('race-my-sum').textContent = mySum;
   $('race-opp-sum').textContent = opSum;
-  const roundDiff = (Race.rolled && Race.oppRolled) ? clamp20((mySum-opSum)*2) : 0;
+  const roundDiff = (Race.rolled && Race.oppRolled) ? raceDiff() : 0;
   $('race-diff-val').textContent = roundDiff;
   $('race-total-val').textContent = Race.total;
   // Buttons
   const rollBtn = $('race-roll-btn');
   const rerollBtn = $('race-reroll-btn');
+  rerollBtn.textContent = State.dailyReroll > 0 ? '♻️ 当日重投（免费）' : '♻️ CP 重投（消耗 1）';
   const nextBtn = $('race-next-btn');
   const finishBtn = $('race-finish-btn');
-  if(Race.round > 3){
+  if(Race.round > Race.lastRound){
     rollBtn.style.display = 'none'; rerollBtn.style.display = 'none';
     nextBtn.style.display = 'none';
     finishBtn.style.display = '';
     return;
   }
   if(!Race.rolled){
-    rollBtn.style.display = ''; rollBtn.disabled = false;
+    rollBtn.style.display = ''; rollBtn.disabled = Race.rolling;
     rerollBtn.style.display = ''; rerollBtn.disabled = true;
     nextBtn.style.display = 'none'; finishBtn.style.display = 'none';
   } else {
     rollBtn.style.display = 'none';
-    rerollBtn.style.display = ''; rerollBtn.disabled = (State.intellect<=0) || (Race.myLocked[0]&&Race.myLocked[1]);
-    nextBtn.style.display = ''; nextBtn.disabled = false;
+    rerollBtn.style.display = '';
+    rerollBtn.disabled = Race.rolling || (State.dailyReroll <= 0 && State.intellect <= 0) || Race.myLocked.every(Boolean);
+    nextBtn.style.display = ''; nextBtn.disabled = Race.rolling;
+    nextBtn.textContent = Race.round === Race.lastRound ? '结算本轮' : '下一轮 ▶';
     finishBtn.style.display = 'none';
   }
+  if(Race.gpMatch) rerollBtn.style.display = 'none';
 }
 
 function clamp20(n){ return Math.max(-20, Math.min(20, n)); }
 
 function raceRoll(){
-  if(Race.rolled) return;
+  if(Race.rolled || Race.rolling || Race.round > Race.lastRound) return;
+  Race.rolling = true;
+  $('race-roll-btn').disabled = true;
   // Animate
   $('race-die-my1').classList.add('rolling');
   $('race-die-my2').classList.add('rolling');
@@ -734,12 +850,24 @@ function raceRoll(){
       Race.myDice = [rollD6(), rollD6()];
       Race.oppDice = [rollD6(), rollD6()];
       Race.oppBonus = Math.floor(Math.random()*5);
+      Race.rolling = false;
       Race.rolled = true;
       Race.oppRolled = true;
+      if(Race.gpMatch){
+        const diff = raceDiff();
+        // 原稿只有胜负。同分以次要任务决胜，随本次骰点一起锁定。
+        State.gpResults[Race.round-1] = {
+          myDice:Race.myDice, oppDice:Race.oppDice,
+          myBonus:Race.myBonus, oppBonus:Race.oppBonus,
+          opponent:raceOpponent(Race.round), diff,
+          won:diff === 0 ? Math.random() < 0.5 : diff > 0
+        };
+      }
       // Count story flags: 冲锋结果12 / 士气结果2
       const myTotal = Race.myDice[0]+Race.myDice[1];
       if(myTotal === 12){ State.chargeCount += 1; showAttributePopup('冲锋12', 1); }
       if(myTotal === 2){ State.moraleCount += 1; showAttributePopup('士气2', 1); }
+      saveGame();
       logRace('第 ' + Race.round + ' 轮：你 ' + Race.myDice.join('+') + '(+' + Race.myBonus + ') vs 对手 ' + Race.oppDice.join('+') + (Race.oppBonus?'(+'+Race.oppBonus+')':''));
       updateRaceUI();
     }
@@ -749,8 +877,9 @@ function raceRoll(){
 function rollD6(){ return Math.floor(Math.random()*6)+1; }
 
 function raceReroll(){
-  if(!Race.rolled) return;
-  if(State.intellect <= 0) return;
+  if(!Race.rolled || Race.rolling || Race.gpMatch || Race.round > Race.lastRound) return;
+  const free = State.dailyReroll > 0;
+  if(!free && State.intellect <= 0) return;
   // 选一颗未锁定且分数较低的骰子重投
   let pick = -1;
   if(!Race.myLocked[0] && !Race.myLocked[1]){
@@ -761,8 +890,14 @@ function raceReroll(){
     pick = 1;
   }
   if(pick < 0) return;
-  State.intellect -= 1;
-  showAttributePopup('intellect', -1);
+  Race.rolling = true;
+  updateRaceUI();
+  if(free){
+    State.dailyReroll = 0;
+  } else {
+    State.intellect -= 1;
+    showAttributePopup('intellect', -1);
+  }
   updateHUD();
   const die = $('race-die-my'+(pick+1));
   die.classList.add('rolling');
@@ -776,38 +911,60 @@ function raceReroll(){
       die.classList.remove('rolling');
       Race.myDice[pick] = rollD6();
       Race.myLocked[pick] = true;
-      logRace('CP 重投第' + (pick+1) + '颗骰子 → ' + Race.myDice[pick]);
+      Race.rolling = false;
+      saveGame();
+      logRace((free ? '当日免费重投第' : 'CP 重投第') + (pick+1) + '颗骰子 → ' + Race.myDice[pick]);
       updateRaceUI();
     }
   }, 60);
 }
 
-function raceNext(){
-  if(!Race.rolled) return;
-  // Settle this round
+function raceDiff(){
   const mySum = Race.myDice[0]+Race.myDice[1]+Race.myBonus;
   const opSum = Race.oppDice[0]+Race.oppDice[1]+Race.oppBonus;
-  const diff = clamp20((mySum - opSum) * 2);
+  return clamp20((mySum - opSum) * 2);
+}
+
+function raceNext(){
+  if(!Race.rolled || Race.rolling || Race.round > Race.lastRound) return;
+  const diff = raceDiff();
   Race.total += diff;
-  if(mySum > opSum){
+  if(Race.gpMatch && diff === 0){
+    const won = State.gpResults[Race.round-1].won;
+    if(won) Race.wins++;
+    logRace('  → 同分，次要任务决胜：' + (won ? '胜' : '负') + '（胜场 ' + Race.wins + '）', won ? 'log-win' : 'log-lose');
+  } else if(diff > 0){
     Race.wins += 1;
     logRace('  → 本轮胜 +'+diff+'（胜场 '+Race.wins+'）', 'log-win');
-  } else if(mySum < opSum){
+  } else if(diff < 0){
     logRace('  → 本轮负 '+diff, 'log-lose');
   } else {
     logRace('  → 本轮平（不计胜场）', 'log-lose');
   }
   Race.round += 1;
+  if(Race.round > Race.lastRound){
+    // 保留最后一轮的骰点供核对，直到玩家查看结果。
+    if(!Race.gpMatch) saveGame();
+    updateRaceUI();
+    return;
+  }
   Race.rolled = false;
   Race.oppRolled = false;
+  Race.oppBonus = 0;
   Race.myDice = [0,0];
   Race.oppDice = [0,0];
   Race.myLocked = [false,false];
+  if(!Race.gpMatch) saveGame();
   updateRaceUI();
 }
 
 function raceFinish(){
+  if(Race.round <= Race.lastRound || !$('race-modal').classList.contains('show')) return;
   $('race-modal').classList.remove('show');
+  if(Race.gpMatch){
+    renderScene(Race.gpMatch.after);
+    return;
+  }
   State.storeRaceScore = Race.total;
   State.storeRaceWins = Race.wins;
   State.storeRacePlayed = true;
@@ -826,7 +983,7 @@ function raceFinish(){
     else if(Race.wins === 2){ State.chapter2Ending = 2; nextId = 'p2_9_14'; }
     else { State.chapter2Ending = 3; nextId = 'p2_9_14d'; }
   }
-  setTimeout(()=>renderScene(nextId), 300);
+  goToScene(nextId, 300);
 }
 
 function logRace(msg, cls){
@@ -853,7 +1010,7 @@ function runMoraleCheck(choice){
   State.__lastMoralePass = pass;
   showAttributePopup('士气检定 ' + roll + (pass?' ✓':' ✗'), pass?1:-1);
   const nextId = pass ? (choice.nextSuccess || choice.next) : (choice.nextFail || choice.next);
-  if(nextId) setTimeout(()=>renderScene(nextId), 500);
+  if(nextId) goToScene(nextId, 500);
 }
 
 function buyMysteriousRing(){
@@ -912,6 +1069,12 @@ function updateHUD(){
     }
     let dow = State.chapterTwoStarted ? (' ' + weekdayName(State.dayOfWeek)) : '';
     el.textContent = mon + '第' + State.week + '周' + dow + ' | ' + '❤️'.repeat(State.energy) + '🖤'.repeat(Math.max(0, State.maxEnergy - State.energy)) + extra;
+    const gpDay = Scenes[currentSceneId]?.gpDay;
+    if(gpDay != null){
+      const wins = grandPrixWins(State);
+      const record = State.gpResults.length ? ' · ' + wins + '胜' + (State.gpResults.length - wins) + '负' : '';
+      el.textContent = ['八月 · 周六 · 赛前夜','八月 · 周日 · 第一天','八月 · 周一 · 第二天'][gpDay] + record + ' · 李工好感 ' + State.ligong;
+    }
   }
   // CP == 计谋
   const cpEl = $('hud-cp');
@@ -954,11 +1117,7 @@ function getNextSceneId(id){
 
 // Advance dialogue
 function advance(){
-  if($('choices-layer').classList.contains('show')) return;
-  if($('title-screen').classList.contains('hidden')===false) return;
-  if($('name-input-screen').classList.contains('hidden')===false) return;
-  if($('ending-screen').classList.contains('show')) return;
-  if($('fade-overlay').classList.contains('show')) return;
+  if(!canAdvance() || !$('dialogue-box').classList.contains('show')) return;
 
   // Skip typewriter if typing
   if(skipTypewriter()) return;
@@ -987,40 +1146,8 @@ function advance(){
     return;
   }
 
-  // Random encounter: go to first-part scene (re_X1/re_X2 markers that have `next`)
-  if(curSc && (curSc.zhou || curSc.huyou || curSc.tan || curSc.yao || curSc.alex) && !curSc.choices){
-    const next = getNextSceneId(currentSceneId);
-    if(next){
-      $('fade-overlay').classList.add('show');
-      setTimeout(()=>{
-        renderScene(next);
-        $('fade-overlay').classList.remove('show');
-      }, 400);
-      return;
-    }
-  }
-
-  // Random encounter outro: return to original scene
-  if(curSc && curSc.encounterOutro){
-    const returnTo = takeEncounterReturn();
-    $('fade-overlay').classList.add('show');
-    setTimeout(()=>{
-      renderScene(returnTo);
-      $('fade-overlay').classList.remove('show');
-    }, 400);
-    return;
-  }
-
-  // Get next scene
-  const next = getNextSceneId(currentSceneId);
-  if(next){
-    // Fade transition
-    $('fade-overlay').classList.add('show');
-    setTimeout(()=>{
-      renderScene(next);
-      $('fade-overlay').classList.remove('show');
-    }, 400);
-  }
+  const next = curSc?.encounterOutro ? takeEncounterReturn() : getNextSceneId(currentSceneId);
+  if(next) goToScene(next);
 }
 
 // 小剧场是主线的子程序，返回地址只在内存里。丢失时兜底回路线选择——绝不能交给 getNextSceneId
@@ -1031,37 +1158,32 @@ function takeEncounterReturn(){
   return returnTo;
 }
 
-// Grab a random encounter scene during prologue (called at choice points)
-function grabRandomEncounter(){
-  // Only during prologue, before route selection
-  if(State.route !== null) return null;
-  // 15% chance
-  if(Math.random() > 0.15) return null;
+const encounterScenes = {
+  zhou:['re_zhou1','re_zhou2'],
+  huyou:['re_huyou1','re_huyou2'],
+  tan:['re_tan1','re_tan2'],
+  yao:['re_yao1','re_yao2'],
+  alex:['re_alex1','re_alex2','re_alex3'],
+  kids:['re_kids1']
+};
 
-  // Pick an unencountered character
-  const pool = [];
-  if(!State.randomEncountered.zhou) pool.push('zhou');
-  if(!State.randomEncountered.huyou) pool.push('huyou');
-  if(!State.randomEncountered.tan) pool.push('tan');
-  if(!State.randomEncountered.yao) pool.push('yao');
-  if(!State.randomEncountered.alex) pool.push('alex');
-  if(!State.randomEncountered.kids) pool.push('kids');
-  if(pool.length === 0) return null;
-
+function pickEncounter(allowRepeat){
+  // 先筛当天可出现的人。即使所有人都见过了，重抽也不能越过日期限制。
+  const eligible = Object.keys(encounterScenes).filter(key=>
+    key !== 'kids' || State.dayOfWeek === 6 || State.isHoliday
+  );
+  const unseen = eligible.filter(key=>!State.randomEncountered[key]);
+  const pool = unseen.length || !allowRepeat ? unseen : eligible;
+  if(!pool.length) return null;
   const pick = pool[Math.floor(Math.random() * pool.length)];
-  const scenes = {
-    zhou:['re_zhou1','re_zhou2'],
-    huyou:['re_huyou1','re_huyou2'],
-    tan:['re_tan1','re_tan2'],
-    yao:['re_yao1','re_yao2'],
-    alex:['re_alex1','re_alex2','re_alex3'],
-    kids:['re_kids1']
-  };
-  const ids = scenes[pick];
-  const reId = ids[Math.floor(Math.random() * ids.length)];
-
   State.randomEncountered[pick] = true;
-  return reId;
+  const variants = encounterScenes[pick];
+  return variants[Math.floor(Math.random() * variants.length)];
+}
+
+function grabRandomEncounter(){
+  if(State.route !== null || Math.random() > 0.15) return null;
+  return pickEncounter(false);
 }
 
 // HUD 满格参考：affinity * 10（仅显示用）
@@ -1071,7 +1193,7 @@ const AFFINITY_NORMAL_PCT = 50;
 
 function checkEnding(route){
   $('fade-overlay').classList.add('show');
-  setTimeout(()=>{
+  afterScene(()=>{
     let ending;
     if(route==='haidi'){
       if(State.haidi >= AFFINITY_MAX) ending = 'ending_haidi_good';
@@ -1103,6 +1225,9 @@ function checkEnding(route){
 }
 
 function showEnding(sc){
+  setAutoMode(false);
+  stopAutoOvertime();
+  $('ending-screen').scrollTop = 0;
   $('dialogue-box').classList.remove('show');
   setChar('left', null);
   setChar('center', null);
@@ -1114,15 +1239,23 @@ function showEnding(sc){
   $('ending-type').textContent = sc.type;
   $('ending-title').textContent = sc.title;
   $('ending-text').innerHTML = sc.text.replace(/\n/g,'<br>');
+  $('btn-epilogue').hidden = !sc.epilogue;
+  if(sc.epilogue){
+    const affinity = document.createElement('div');
+    affinity.className = 'ending-affinity';
+    affinity.textContent = '好感度　' + ['haidi','duorou','ligong','shalaxi','ss','tp']
+      .map(k=>(Chars[k]?.name || 'TP') + ' ' + State[k]).join('　');
+    $('ending-text').appendChild(affinity);
+  }
 
   // Ligong WTC image popup
   if(sc.showLigongImage){
-    setTimeout(()=>{
+    afterScene(()=>{
       $('ligong-image-modal').classList.add('show');
     }, 800);
   }
 
-  setTimeout(()=>{
+  afterScene(()=>{
     $('ending-screen').classList.add('show');
   }, 1500);
 }
@@ -1134,6 +1267,9 @@ function saveGame(){
   const data = {
     scene: State.randomReturnTo || currentSceneId,
     player: State.player,
+    hasNamed: State.hasNamed,
+    __lastMoraleRoll: State.__lastMoraleRoll,
+    __busyNpcName: State.__busyNpcName,
     haidi: State.haidi,
     duorou: State.duorou,
     ligong: State.ligong,
@@ -1163,13 +1299,16 @@ function saveGame(){
     // Chapter 2
     chapterTwoStarted: State.chapterTwoStarted,
     money: State.money,
+    purchases: State.purchases,
     addiction: State.addiction,
     dayOfWeek: State.dayOfWeek,
+    isHoliday: State.isHoliday,
     chargeCount: State.chargeCount,
     moraleCount: State.moraleCount,
     heresyCount: State.heresyCount,
     dailyReroll: State.dailyReroll,
     npcMetToday: State.npcMetToday,
+    revisitingPosters: State.revisitingPosters,
     ateToday: State.ateToday,
     battleToday: State.battleToday,
     eventToday: State.eventToday,
@@ -1187,15 +1326,34 @@ function saveGame(){
     chapter3Started: State.chapter3Started,
     chapter3Ending: State.chapter3Ending,
     leagueQualified: State.leagueQualified,
-    mysteriousRing: State.mysteriousRing
+    mysteriousRing: State.mysteriousRing,
+    gpRole: State.gpRole,
+    gpResults: State.gpResults,
+    chapter4Ending: State.chapter4Ending
   };
-  localStorage.setItem('warhammer_save', JSON.stringify(data));
+  if($('race-modal').classList.contains('show') && !Race.gpMatch){
+    if(Race.rolling) return false;
+    data.storeRaceProgress = Object.fromEntries(storeRaceFields.map(key=>[key,Race[key]]));
+  }
+  try{
+    localStorage.setItem('warhammer_save', JSON.stringify(data));
+    return true;
+  }catch(e){
+    console.warn('无法存档', e);
+    return false;
+  }
 }
 
 function loadGame(){
-  const raw = localStorage.getItem('warhammer_save');
-  if(!raw) return null;
-  return JSON.parse(raw);
+  try{
+    const data = JSON.parse(localStorage.getItem('warhammer_save'));
+    if(typeof data?.scene !== 'string' ||
+        (data.scene !== 'p4_tbc' && !Object.hasOwn(Scenes, data.scene))) return null;
+    return data;
+  }catch(e){
+    console.warn('无法读取存档', e);
+    return null;
+  }
 }
 
 function startNewGame(){
@@ -1229,7 +1387,6 @@ function startNewGame(){
   State.morningLuckBonus = false;
   State.route = null;
   State.autoOvertime = false;
-  State.__autoOtBusy = false;
   if(typeof clearAutoOvertimeTimer === 'function') clearAutoOvertimeTimer();
   if(typeof updateAutoOvertimeBtn === 'function') updateAutoOvertimeBtn();
   State.randomEncountered = {zhou:false, huyou:false, tan:false, yao:false, alex:false, kids:false};
@@ -1242,14 +1399,16 @@ function startNewGame(){
 }
 
 function resetChapterTwoState(){
+  State.revisitingPosters = false;
   State.chapterTwoStarted = false;
   State.money = 0;
+  State.purchases = {};
   State.addiction = 0;
   State.dayOfWeek = 1;
   State.chargeCount = 0;
   State.moraleCount = 0;
   State.heresyCount = 0;
-  State.dailyReroll = 0;
+  resetDailyBonuses();
   State.npcMetToday = {haidi:false, duorou:false, ligong:false, shalaxi:false};
   State.ateToday = false;
   State.battleToday = false;
@@ -1268,7 +1427,11 @@ function resetChapterTwoState(){
   State.chapter3Ending = null;
   State.leagueQualified = false;
   State.mysteriousRing = false;
+  State.gpRole = 'player';
+  State.gpResults = [];
+  State.chapter4Ending = null;
   State.__busyNpcName = null;
+  State.__lastMoraleRoll = null;
 }
 
 function continueGame(){
@@ -1276,6 +1439,9 @@ function continueGame(){
   if(!data) return;
   State.__endingLock = false;
   State.player = data.player || '新兵';
+  State.hasNamed = data.hasNamed ?? false;
+  State.__lastMoraleRoll = data.__lastMoraleRoll ?? null;
+  State.__busyNpcName = data.__busyNpcName ?? null;
   State.haidi = data.haidi || 0;
   State.duorou = data.duorou || 0;
   State.ligong = data.ligong || 0;
@@ -1289,7 +1455,7 @@ function continueGame(){
   State.dailyDiceMod = data.dailyDiceMod || 0;
   State.day = data.day || 1;
   State.week = data.week || 1;
-  State.energy = data.energy || 5;
+  State.energy = data.energy ?? 5;
   State.maxEnergy = data.maxEnergy || 5;
   State.diceGodWorshiped = data.diceGodWorshiped || false;
   State.worshipedToday = data.worshipedToday || false;
@@ -1310,13 +1476,16 @@ function continueGame(){
   // Chapter 2
   State.chapterTwoStarted = !!data.chapterTwoStarted;
   State.money = data.money || 0;
+  State.purchases = data.purchases || {};
   State.addiction = data.addiction || 0;
   State.dayOfWeek = data.dayOfWeek || 1;
+  State.isHoliday = data.isHoliday === true;
   State.chargeCount = data.chargeCount || 0;
   State.moraleCount = data.moraleCount || 0;
   State.heresyCount = data.heresyCount || 0;
   State.dailyReroll = data.dailyReroll || 0;
   State.npcMetToday = data.npcMetToday || {haidi:false, duorou:false, ligong:false, shalaxi:false};
+  State.revisitingPosters = !!data.revisitingPosters;
   State.ateToday = !!data.ateToday;
   State.battleToday = !!data.battleToday;
   State.eventToday = !!data.eventToday;
@@ -1334,11 +1503,23 @@ function continueGame(){
   State.chapter3Ending = data.chapter3Ending || null;
   State.leagueQualified = !!data.leagueQualified;
   State.mysteriousRing = !!data.mysteriousRing;
+  State.gpRole = data.gpRole || 'player';
+  State.gpResults = data.gpResults || [];
+  State.chapter4Ending = data.chapter4Ending || null;
   $('hud').classList.add('show');
   updateHUD();
   $('title-screen').classList.add('hidden');
   $('name-input-screen').classList.add('hidden');
-  renderScene(data.scene && data.scene.startsWith('re_') ? 'c1_choice' : data.scene);
+  let scene = data.scene;
+  if(scene === 'p4_tbc') scene = [4,5].includes(State.chapter3Ending) ? 'p4_spectate' : 'p4_1';
+  renderScene(scene && scene.startsWith('re_') ? 'c1_choice' : scene, true);
+  const saved = data.storeRaceProgress;
+  if(saved && Scenes[scene]?.choices?.some(c=>c.action==='storeRace') &&
+      [1,2,3,4].includes(saved.round) && [saved.myDice,saved.oppDice,saved.myLocked].every(a=>Array.isArray(a) && a.length===2)){
+    skipTypewriter();
+    $('dialogue-box').classList.remove('show');
+    openStoreRaceModal(State.month, null, saved);
+  }
 }
 
 /* ========================================
@@ -1349,15 +1530,6 @@ $('game').addEventListener('click', (e)=>{
   if(e.target.closest('button') || e.target.closest('.choice-btn')) return;
   if($('choices-layer').classList.contains('show')) return;
   if($('ending-screen').classList.contains('show')) return;
-  // Modal overlays block advance
-  if($('race-modal').classList.contains('show')) return;
-  if($('worship-modal').classList.contains('show')) return;
-  if($('shop-overlay').classList.contains('show')) return;
-  if($('qte-modal').classList.contains('show')) return;
-  if($('qrcode-modal').classList.contains('show')) return;
-  if($('yao-image-modal').classList.contains('show')) return;
-  if($('ligong-image-modal').classList.contains('show')) return;
-  if($('kids-image-modal') && $('kids-image-modal').classList.contains('show')) return;
   advance();
 });
 
@@ -1392,7 +1564,15 @@ $('btn-about').addEventListener('click', ()=>{
   alert('《达米拉多战锤俱乐部 - 战火与羁绊》\n\n一个关于战锤、友情与选择的文字冒险游戏。\n\n你将扮演一位新加入达米拉多战锤俱乐部的玩家，\n在与俱乐部成员的互动中做出选择，\n你的每一个决定都将影响最终的结局。\n\n可攻略角色：\n💙 海底 — 俱乐部负责人，冷静沉稳\n🧡 多肉 — 涂装高手，活泼开朗\n💜 李工 — 新玩家，社恐但真诚\n💜 青嶙 — 神秘常客，色孽的引诱\n🐟 SS — 比耶鱼，爱好血碗/小飞机/巢都，神秘莫测\n\n周师傅、忽悠、谭老师、药师傅、Alex 会作为随机事件出现在剧情中。\n\n点击屏幕推进剧情，选择影响好感度与结局。\n\n⚠ 色孽线包含黑暗主题内容。\n⚠ SS线好感度获取极难，需要耐心。');
 });
 
+$('btn-epilogue').addEventListener('click', ()=>{
+  if(!Scenes[currentSceneId]?.epilogue) return;
+  $('ending-screen').classList.remove('show');
+  renderScene('p5_1');
+});
+
 $('btn-restart').addEventListener('click', ()=>{
+  leaveScene();
+  $('btn-continue').style.display = loadGame() ? '' : 'none';
   $('ending-screen').classList.remove('show');
   $('title-screen').classList.remove('hidden');
   $('dialogue-box').classList.remove('show');
@@ -1429,7 +1609,6 @@ $('btn-restart').addEventListener('click', ()=>{
   State.morningLuckBonus = false;
   State.route = null;
   State.autoOvertime = false;
-  State.__autoOtBusy = false;
   if(typeof clearAutoOvertimeTimer === 'function') clearAutoOvertimeTimer();
   if(typeof updateAutoOvertimeBtn === 'function') updateAutoOvertimeBtn();
   State.randomEncountered = {zhou:false, huyou:false, tan:false, yao:false, alex:false, kids:false};
@@ -1439,23 +1618,20 @@ $('btn-restart').addEventListener('click', ()=>{
   $('hud').classList.remove('show');
 });
 
+let saveFeedbackTimer;
+const saveLabel = $('btn-save').textContent;
 $('btn-save').addEventListener('click', (e)=>{
   e.stopPropagation();
-  if(currentSceneId && Scenes[currentSceneId] && !Scenes[currentSceneId].type){
-    saveGame();
-    const btn = $('btn-save');
-    const orig = btn.textContent;
-    btn.textContent = '✓';
-    setTimeout(()=>btn.textContent = orig, 1000);
-  }
+  if(!currentSceneId || Scenes[currentSceneId].type || $('fade-overlay').classList.contains('show')) return;
+  const btn = $('btn-save');
+  btn.textContent = saveGame() ? '✓' : '⚠';
+  clearTimeout(saveFeedbackTimer);
+  saveFeedbackTimer = setTimeout(()=>btn.textContent = saveLabel, 1000);
 });
 
 $('btn-auto').addEventListener('click', (e)=>{
   e.stopPropagation();
-  State.autoMode = !State.autoMode;
-  const btn = $('btn-auto');
-  btn.style.color = State.autoMode ? 'var(--gold-l)' : '';
-  btn.style.borderColor = State.autoMode ? 'var(--gold-d)' : '';
+  setAutoMode(!State.autoMode);
 });
 
 $('btn-skip').addEventListener('click', (e)=>{
@@ -1465,7 +1641,7 @@ $('btn-skip').addEventListener('click', (e)=>{
 
 $('btn-skip-branch').addEventListener('click', (e)=>{
   e.stopPropagation();
-  skipToNextBranch();
+  skipToNextChoice();
 });
 
 $('btn-skip-overtime').addEventListener('click', (e)=>{
@@ -1482,10 +1658,6 @@ function updateAutoOvertimeBtn(){
 }
 
 function clearAutoOvertimeTimer(){
-  if(State.__autoOtTimer){
-    clearTimeout(State.__autoOtTimer);
-    State.__autoOtTimer = null;
-  }
   if(State.__autoOtInterval){
     clearInterval(State.__autoOtInterval);
     State.__autoOtInterval = null;
@@ -1495,7 +1667,6 @@ function clearAutoOvertimeTimer(){
 function stopAutoOvertime(msg){
   const wasOn = State.autoOvertime;
   State.autoOvertime = false;
-  State.__autoOtBusy = false;
   clearAutoOvertimeTimer();
   updateAutoOvertimeBtn();
   if(wasOn && msg) alert(msg);
@@ -1517,7 +1688,6 @@ function toggleAutoOvertime(){
   );
   if(!ok) return;
   State.autoOvertime = true;
-  State.__autoOtBusy = false;
   updateAutoOvertimeBtn();
   // 持续轮询，不依赖刚好停在某个场景
   clearAutoOvertimeTimer();
@@ -1531,28 +1701,8 @@ function toggleAutoOvertime(){
   tickAutoOvertime();
 }
 
-function scheduleAutoOvertime(){
-  if(!State.autoOvertime) return;
-  // interval 已在跑时不必再叠 timeout
-  if(State.__autoOtInterval) return;
-  clearTimeout(State.__autoOtTimer);
-  State.__autoOtTimer = setTimeout(tickAutoOvertime, 200);
-}
-
 function tickAutoOvertime(){
-  if(!State.autoOvertime) return;
-  if(State.__autoOtBusy) return;
-  if(State.__endingLock) return;
-  if($('ending-screen') && $('ending-screen').classList.contains('show')){
-    stopAutoOvertime('已进入结局，「每日加班」快进已停止。');
-    return;
-  }
-  if($('title-screen') && !$('title-screen').classList.contains('hidden')) return;
-  if($('name-input-screen') && !$('name-input-screen').classList.contains('hidden')) return;
-  // fade 短暂出现时跳过本轮，不永久卡住
-  if($('fade-overlay') && $('fade-overlay').classList.contains('show')) return;
-  if($('race-modal') && $('race-modal').classList.contains('show')) return;
-  if($('qte-modal') && $('qte-modal').classList.contains('show')) return;
+  if(!State.autoOvertime || State.__endingLock || !canAdvance()) return;
 
   // 店赛/模型展临近停止
   if(State.chapterTwoStarted && State.week >= 4 && State.dayOfWeek >= 5){
@@ -1573,7 +1723,8 @@ function tickAutoOvertime(){
       currentSceneId.startsWith('p2_9_14') ||
       currentSceneId.startsWith('p2_9_15') ||
       currentSceneId.startsWith('p3_6_') ||
-      currentSceneId.startsWith('p4_'))){
+      currentSceneId.startsWith('p4_') ||
+      currentSceneId.startsWith('p5_'))){
     stopAutoOvertime('已进入店赛/模型展/联赛，「每日加班」快进已停止。');
     return;
   }
@@ -1584,30 +1735,9 @@ function tickAutoOvertime(){
 
   skipTypewriter();
 
-  const pick = (choice)=>{
+  const pick = choice=>{
     if(!choice) return false;
-    State.__autoOtBusy = true;
-    $('choices-layer').classList.remove('show');
-    setTimeout(()=>{
-      State.__autoOtBusy = false;
-      if(!State.autoOvertime) return;
-      makeChoice(choice);
-    }, 120);
-    return true;
-  };
-
-  const advanceNarration = ()=>{
-    State.__autoOtBusy = true;
-    setTimeout(()=>{
-      State.__autoOtBusy = false;
-      if(!State.autoOvertime) return;
-      const next = sc.next || (sc.nextFn ? sc.nextFn(State) : null) || getNextSceneId(id);
-      if(next){
-        renderScene(next);
-      } else {
-        advance();
-      }
-    }, 120);
+    makeChoice(choice);
     return true;
   };
 
@@ -1634,7 +1764,8 @@ function tickAutoOvertime(){
      id === 'p2_9_4' || id === 'p3_3' ||
      (id && id.startsWith('p2_9_') && id.endsWith('_end'))){
     if(!sc.choices && !sc.choicesFn){
-      if(advanceNarration()) return;
+      advance();
+      return;
     }
   }
 
@@ -1657,130 +1788,34 @@ function tickAutoOvertime(){
       // 停在选项让玩家自己点（避免乱选线）；若只有「继续」类可自动点
       return;
     }
-    if(sc.endingCheck || sc.type) return;
-    if(sc.encounterOutro){
-      State.__autoOtBusy = true;
-      setTimeout(()=>{
-        State.__autoOtBusy = false;
-        if(!State.autoOvertime) return;
-        renderScene(takeEncounterReturn());
-      }, 120);
-      return;
-    }
-    advanceNarration();
+    if(!sc.endingCheck && !sc.type) advance();
   }
 }
 
-// Skip instantly to the next choice/ending scene
+// 快进只跳过纯对白。按真实出口行进，不能从选项按对象声明顺序跳到别的线路。
 function skipToNextChoice(){
-  if($('choices-layer').classList.contains('show')) return;
-  if($('title-screen').classList.contains('hidden')===false) return;
-  if($('name-input-screen').classList.contains('hidden')===false) return;
-  if($('ending-screen').classList.contains('show')) return;
-  if($('fade-overlay').classList.contains('show')) return;
-
-  // Skip current typewriter
+  if(!canAdvance() || !$('dialogue-box').classList.contains('show')) return;
   skipTypewriter();
-
-  // Walk forward through scenes until we hit choices, endingCheck, or ending
-  let curId = currentSceneId;
-  let steps = 0;
-  const maxSteps = 200; // safety limit
-
-  while(steps < maxSteps){
-    const sc = Scenes[curId];
-    if(!sc) break;
-
-    // Stop at choice scenes
-    if(sc.choices) break;
-    // Stop at ending triggers
-    if(sc.endingCheck) break;
-    // Stop at ending display
-    if(sc.type) break;
-
-    // 小剧场 outro 只能回主线，不能按 key 顺序顺延
-    if(sc.encounterOutro){
-      curId = takeEncounterReturn();
-      steps++;
-      continue;
+  let id = currentSceneId;
+  const seen = new Set();
+  while(!seen.has(id)){
+    seen.add(id);
+    const sc = Scenes[id];
+    if(sc.choices || sc.choicesFn || sc.endingCheck || sc.type || (sc.nameInput && !State.hasNamed)){
+      if(id === currentSceneId) advance();
+      break;
     }
-
-    // Get next scene
-    let nextId = null;
-    if(sc.next){
-      nextId = sc.next;
-    } else {
-      const keys = Object.keys(Scenes);
-      const idx = keys.indexOf(curId);
-      if(idx >= 0 && idx < keys.length - 1){
-        nextId = keys[idx+1];
-      }
-    }
-
-    if(!nextId) break;
-    curId = nextId;
-    steps++;
+    const next = sc.encounterOutro ? takeEncounterReturn() : getNextSceneId(id);
+    const dest = Scenes[next];
+    if(!dest) break;
+    id = next;
+    // 大奖赛跨日的纯对白也要同步日期；奖励与互动必须在对应场景结算。
+    if(dest.gpDay != null && dest.gpDay !== sc.gpDay) setGrandPrixDay(dest.gpDay);
+    if(dest.onEnter || dest.flags || dest.money || dest.addiction || dest.energyDelta ||
+       dest.affinity || dest.attributes || dest.showYaoImage || dest.showKidsImage ||
+       dest.qte) break;
   }
-
-  if(steps > 0 && curId !== currentSceneId){
-    $('fade-overlay').classList.add('show');
-    setTimeout(()=>{
-      renderScene(curId);
-      $('fade-overlay').classList.remove('show');
-    }, 300);
-  }
-}
-
-// Skip to the next route-branching choice (scenes with route-setting choices)
-function skipToNextBranch(){
-  if($('choices-layer').classList.contains('show')) return;
-  if($('title-screen').classList.contains('hidden')===false) return;
-  if($('name-input-screen').classList.contains('hidden')===false) return;
-  if($('ending-screen').classList.contains('show')) return;
-  if($('fade-overlay').classList.contains('show')) return;
-
-  skipTypewriter();
-
-  let curId = currentSceneId;
-  let steps = 0;
-  const maxSteps = 200;
-
-  while(steps < maxSteps){
-    const sc = Scenes[curId];
-    if(!sc) break;
-    if(sc.endingCheck) break;
-    if(sc.type) break;
-    if(sc.choices && sc.choices.some(c => c.route)){
-      break; // found a route-branching choice
-    }
-    // 小剧场 outro 只能回主线，不能按 key 顺序顺延
-    if(sc.encounterOutro){
-      curId = takeEncounterReturn();
-      steps++;
-      continue;
-    }
-    let nextId = null;
-    if(sc.next){
-      nextId = sc.next;
-    } else {
-      const keys = Object.keys(Scenes);
-      const idx = keys.indexOf(curId);
-      if(idx >= 0 && idx < keys.length - 1){
-        nextId = keys[idx+1];
-      }
-    }
-    if(!nextId) break;
-    curId = nextId;
-    steps++;
-  }
-
-  if(steps > 0 && curId !== currentSceneId){
-    $('fade-overlay').classList.add('show');
-    setTimeout(()=>{
-      renderScene(curId);
-      $('fade-overlay').classList.remove('show');
-    }, 300);
-  }
+  if(id !== currentSceneId) goToScene(id, 300);
 }
 
 /* ======== WORSHIP (Dice God) ======== */
@@ -1789,15 +1824,10 @@ function openWorshipModal(){
   const status = $('worship-status');
   const idol = $('worship-idol');
   idol.classList.remove('blessed');
-  if(State.worshipedToday){
-    status.textContent = '今日已朝拜 (+1 CP)';
-    status.classList.add('done');
-    doBtn.disabled = true;
-  } else {
-    status.textContent = '今日尚未朝拜';
-    status.classList.remove('done');
-    doBtn.disabled = false;
-  }
+  status.textContent = State.worshipedToday ? '今日已朝拜，明天再来吧'
+    : State.energy < 1 ? '体力不足，朝拜需要 1 点体力' : '今日尚未朝拜';
+  status.classList.toggle('done', State.worshipedToday);
+  doBtn.disabled = !canWorship(State);
   $('worship-modal').classList.add('show');
 }
 
@@ -1807,16 +1837,16 @@ $('btn-worship').addEventListener('click', (e)=>{
 });
 
 $('worship-do-btn').addEventListener('click', ()=>{
-  if(State.worshipedToday) return;
-  State.worshipedToday = true;
-  State.diceGodWorshiped = true;
-  State.intellect += 1;
-  updateHUD();
+  if(!worshipDiceGod()) return;
   $('worship-idol').classList.add('blessed');
-  $('worship-status').textContent = '朝拜成功！ 计谋+1 (可作CP重投)';
+  $('worship-status').textContent = '朝拜成功！体力 -1，计谋 +1，获得一次当日重投';
   $('worship-status').classList.add('done');
   $('worship-do-btn').disabled = true;
-  showAttributePopup('intellect', 1);
+  // 顶栏可在日常对白期间打开，更新底下的体力文字和可用选项。
+  if(currentSceneId === 'p2_9_1' || currentSceneId === 'p2_flyer_npcs'){
+    renderScene(currentSceneId, true);
+  }
+  saveGame();
 });
 
 $('worship-close-btn').addEventListener('click', ()=>{
@@ -1838,7 +1868,7 @@ $('race-finish-btn').addEventListener('click', (e)=>{ e.stopPropagation(); raceF
 /* Advance day helper: reset per-day flags */
 function advanceDay(){
   State.day += 1;
-  State.worshipedToday = false;
+  resetDailyBonuses();
   State.energy = State.maxEnergy;
   updateHUD();
 }
@@ -1852,6 +1882,7 @@ function startChapter2(){
   State.week = 1;
   State.day = 1;
   State.dayOfWeek = 1;
+  resetDailyBonuses();
   State.maxEnergy = 2;
   State.energy = 2;
   State.addiction = 1; // P2-1 "锤瘾"解锁 +1
@@ -1872,8 +1903,7 @@ function startChapter3(){
   State.storeRaceWins = 0;
   State.storeRaceRank = null;
   State.storeRaceScore = 0;
-  State.worshipedToday = false;
-  State.dailyReroll = 0;
+  resetDailyBonuses();
   State.npcMetToday = {haidi:false, duorou:false, ligong:false, shalaxi:false};
   State.ateToday = false;
   State.battleToday = false;
@@ -1892,8 +1922,7 @@ function finishExpoDay(){
   State.week = 2;
   State.dayOfWeek = 1;
   State.day += 1;
-  State.worshipedToday = false;
-  State.dailyReroll = 0;
+  resetDailyBonuses();
   State.npcMetToday = {haidi:false, duorou:false, ligong:false, shalaxi:false};
   State.ateToday = false;
   State.battleToday = false;
@@ -1901,18 +1930,20 @@ function finishExpoDay(){
   State.maxEnergy = 2;
   State.energy = 2;
   updateHUD();
-  setTimeout(()=>renderScene('p3_2'), 300);
+  goToScene('p3_2', 300);
 }
 
-/* Chapter 2 onEnter: 拜骰神 —— scene P2-9-2 */
+/* 顶栏和日常共用同一次扣费与奖励，进入场景时不再另扣体力。 */
 function worshipDiceGod(){
-  if(State.worshipedToday) return;
+  if(!canWorship(State)) return false;
+  State.energy -= 1;
   State.worshipedToday = true;
   State.diceGodWorshiped = true;
   State.dailyReroll = 1;
   State.intellect += 1;
   showAttributePopup('intellect', 1);
   updateHUD();
+  return true;
 }
 
 /* Chapter 2 onEnter: 聚餐 P2-9-4 */
@@ -1951,24 +1982,7 @@ function runRandomBattle(){
 
 /* Chapter 2: 远处似乎有些热闹 —— 跳进 re_* 小剧场，看完回 p2_9_1 */
 function pickDailyRandomEvent(){
-  const scenes = {
-    zhou:['re_zhou1','re_zhou2'],
-    huyou:['re_huyou1','re_huyou2'],
-    tan:['re_tan1','re_tan2'],
-    yao:['re_yao1','re_yao2'],
-    alex:['re_alex1','re_alex2','re_alex3'],
-    kids:['re_kids1']
-  };
-  const pool = [];
-  for(const key of Object.keys(scenes)){
-    if(!State.randomEncountered[key]) pool.push(key);
-  }
-  // 都看过则允许再随机抽一位（仍能进台词）
-  const keys = pool.length > 0 ? pool : Object.keys(scenes);
-  const pick = keys[Math.floor(Math.random() * keys.length)];
-  State.randomEncountered[pick] = true;
-  const ids = scenes[pick];
-  return ids[Math.floor(Math.random() * ids.length)];
+  return pickEncounter(true);
 }
 
 function applyDailyEventFallbackReward(){
@@ -1994,16 +2008,12 @@ function startDailyEvent(){
   const reId = pickDailyRandomEvent();
   if(reId && Scenes[reId]){
     State.randomReturnTo = 'p2_9_1';
-    $('fade-overlay').classList.add('show');
-    setTimeout(()=>{
-      renderScene(reId);
-      $('fade-overlay').classList.remove('show');
-    }, 400);
+    goToScene(reId);
     return;
   }
   // 兜底：资源事件短剧情
   applyDailyEventFallbackReward();
-  setTimeout(()=>renderScene('p2_9_event'), 400);
+  goToScene('p2_9_event');
 }
 
 /* Chapter 2 onEnter: 每日随机事件（旧入口兼容，已改由 startDailyEvent） */
@@ -2019,21 +2029,21 @@ function markKhorne(){
   State.cutsceneShown.khorne = true;
   updateHUD();
   const next = getNextDaySceneId();
-  setTimeout(()=>renderScene(next), 400);
+  goToScene(next);
 }
 function markHornedRat(){
   State.hornedRatBlessed = true;
   State.cutsceneShown.hornedrat = true;
   updateHUD();
   const next = getNextDaySceneId();
-  setTimeout(()=>renderScene(next), 400);
+  goToScene(next);
 }
 function markSlaneesh(){
   State.slaneeshBlessed = true;
   State.cutsceneShown.slaneesh = true;
   updateHUD();
   const next = getNextDaySceneId();
-  setTimeout(()=>renderScene(next), 400);
+  goToScene(next);
 }
 
 /* ======== YAO IMAGE MODAL ======== */
@@ -2168,6 +2178,7 @@ function paintFinish(){
   applyPaintRewards(hits);
   $('qte-modal').classList.remove('show');
   Paint.stage = 0;
+  scheduleAutoAdvance();
 }
 
 function paintSkip(){
@@ -2178,6 +2189,7 @@ function paintSkip(){
   }
   $('qte-modal').classList.remove('show');
   Paint.stage = 0;
+  scheduleAutoAdvance();
 }
 
 function applyPaintRewards(hits){
@@ -2197,6 +2209,7 @@ function applyPaintRewards(hits){
     State.modelQuality = 20;
   }
   updateHUD();
+  saveGame();
 }
 
 $('paint-action-btn').addEventListener('click', (e)=>{ e.stopPropagation(); paintActionClick(); });
@@ -2205,56 +2218,116 @@ $('qte-close-btn').addEventListener('click', (e)=>{ e.stopPropagation(); paintSk
 $('qte-modal').addEventListener('click', (e)=>{ e.stopPropagation(); });
 
 /* ======== SHOP ======== */
+// 展示和扣款使用同一个标价。每件商品只绑定一次，购买时再核验当前余额。
+const shopItems = Array.from(document.querySelectorAll('.shop-item'), button=>{
+  const product = button.getAttribute('data-product');
+  const price = Number(button.getAttribute('data-price'));
+  function line(cls, text){
+    const span = document.createElement('span');
+    span.className = cls;
+    span.textContent = text;
+    button.appendChild(span);
+    return span;
+  }
+  line('shop-item-name', product);
+  line('shop-item-price', '¥' + price);
+  const status = line('shop-item-status', '');
+  button.addEventListener('click', ()=>buyShopItem(product, price));
+  return {button, product, price, status};
+});
+
+function canAfford(price){
+  return Number.isSafeInteger(price) && price > 0 && State.money >= price;
+}
+
+function openShop(){
+  if(!canAdvance() || $('btn-shop').disabled) return;
+  $('shop-balance').textContent = '余额 ¥' + State.money;
+  for(const {button, product, price, status} of shopItems){
+    button.disabled = !canAfford(price);
+    const count = State.purchases[product] || 0;
+    const action = button.disabled ? '还差 ¥' + (price - State.money) : '购买';
+    status.textContent = count ? '已购 ' + count + ' 件 · ' + action : action;
+  }
+  const button = $('shop-signup');
+  // 与日常菜单共用店赛报名条件和扣款动作，不走模型商品的二维码流程。
+  const signup = currentSceneId === 'p2_9_1' && Scenes.p2_9_1.choicesFn(State)
+    .find(c=>c.action === 'signupRace' && c.enabledIf(State));
+  button.hidden = !signup;
+  if(signup){
+    button.textContent = signup.text;
+    button.onclick = ()=>{
+      if(!$('shop-overlay').classList.contains('show') ||
+         currentSceneId !== 'p2_9_1' || !signup.enabledIf(State)) return;
+      closeShop();
+      handleAction('signupRace', signup);
+    };
+  }
+  $('shop-panel').scrollTop = 0;
+  $('shop-overlay').inert = false;
+  $('shop-overlay').classList.add('show');
+}
+
+function closeShop(){
+  $('shop-overlay').classList.remove('show');
+  $('shop-overlay').inert = true;
+  $('shop-signup').onclick = null;
+}
+
+function buyShopItem(product, price){
+  if(!$('shop-overlay').classList.contains('show') || !canAfford(price)) return;
+  closeShop();
+  State.money -= price;
+  State.purchases[product] = (State.purchases[product] || 0) + 1;
+  updateHUD();
+  // 日常页上的余额及报名选项也要刷新，不能重新结算当前场景。
+  if(currentSceneId === 'p2_9_1') renderScene(currentSceneId, true);
+  const saved = saveGame();
+  $('qrcode-product').textContent = product + ' × 1\n扣除 ¥' + price + '　余额 ¥' + State.money
+    + (saved ? '' : '\n自动存档失败，请在离开前重试存档。');
+  $('qrcode-panel').scrollTop = 0;
+  $('qrcode-modal').inert = false;
+  $('qrcode-modal').classList.add('show');
+}
+
 $('btn-shop').addEventListener('click', (e)=>{
   e.stopPropagation();
-  $('shop-overlay').classList.add('show');
+  openShop();
 });
 
-$('shop-close').addEventListener('click', ()=>{
-  $('shop-overlay').classList.remove('show');
-});
+$('shop-close').addEventListener('click', closeShop);
 
 $('shop-overlay').addEventListener('click', (e)=>{
-  if(e.target === $('shop-overlay')){
-    $('shop-overlay').classList.remove('show');
-  }
+  if(e.target === $('shop-overlay')) closeShop();
 });
 
-document.querySelectorAll('.shop-item').forEach(el=>{
-  el.addEventListener('click', ()=>{
-    const product = el.getAttribute('data-product');
-    showQRCode(product);
-  });
-});
-
-$('qrcode-close').addEventListener('click', ()=>{
+function closeReceipt(){
   $('qrcode-modal').classList.remove('show');
-  $('shop-overlay').classList.remove('show');
-});
+  $('qrcode-modal').inert = true;
+}
 
+$('qrcode-close').addEventListener('click', closeReceipt);
 $('qrcode-modal').addEventListener('click', (e)=>{
-  if(e.target === $('qrcode-modal')){
-    $('qrcode-modal').classList.remove('show');
-    $('shop-overlay').classList.remove('show');
-  }
+  if(e.target === $('qrcode-modal')) closeReceipt();
 });
 
-function showQRCode(product){
-  $('shop-overlay').classList.remove('show');
-  const img = $('qrcode-img');
-  img.style.display = 'block';
-  img.src = './请微信找海底.png';
-  $('qrcode-product').textContent = '已下单：' + product;
-  setTimeout(()=>{
-    $('qrcode-product').textContent = '已下单：' + product;
-    $('qrcode-modal').classList.add('show');
-  }, 300);
+// 关闭按钮和背景点击不再冒泡到游戏底层。关窗后恢复本页的自动播放。
+for(const id of modalIds){
+  $(id).addEventListener('click', e=>{
+    e.stopPropagation();
+    if(!$(id).classList.contains('show')) scheduleAutoAdvance();
+  });
 }
 
 $('btn-menu').addEventListener('click', (e)=>{
   e.stopPropagation();
+  if($('fade-overlay').classList.contains('show') || Scenes[currentSceneId]?.type) return;
   if(confirm('返回标题画面？\n（进度会自动保存）')){
-    saveGame();
+    if(!saveGame() && !confirm('无法保存进度，仍然返回标题画面？')) return;
+    setAutoMode(false);
+    stopAutoOvertime();
+    leaveScene();
+    State.gamePhase = 'title';
     $('ending-screen').classList.remove('show');
     $('dialogue-box').classList.remove('show');
     $('choices-layer').classList.remove('show');
@@ -2270,17 +2343,6 @@ $('btn-menu').addEventListener('click', (e)=>{
     }
   }
 });
-
-/* Auto-save on scene change */
-const origRender = renderScene;
-renderScene = function(id){
-  origRender(id);
-  if(id && Scenes[id] && !Scenes[id].type && !Scenes[id].choices && !Scenes[id].choicesFn){
-    setTimeout(()=>{
-      try{ saveGame(); }catch(e){}
-    }, 500);
-  }
-};
 
 /* ========================================
    INIT
@@ -2354,7 +2416,17 @@ function debugScene(id){
     console.warn('[debug] 场景不存在:', id);
     return false;
   }
+  // 预览限定日期的场景时，后续选项也沿用对应的游戏日期。
+  if(id === 'p2_9_11' || id.startsWith('re_kids')){
+    if(id === 'p2_9_11'){
+      State.month = 'july';
+      State.week = 4;
+    }
+    State.dayOfWeek = 6;
+    State.day = (State.week - 1) * 7 + State.dayOfWeek;
+  }
   prepareDebugJump();
+  if(!id.startsWith('re_')) State.randomReturnTo = null;
   renderScene(id);
   console.log('[debug] 已跳转 →', id);
   return true;

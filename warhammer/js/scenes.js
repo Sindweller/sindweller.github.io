@@ -1,6 +1,36 @@
 /* ========================================
    SCENE DATA
 ======================================== */
+// 普通上班一周够报名一次店赛。加班比平日多 60 元，休息日进店不发薪。
+const WORK_PAY = 40;
+const OVERTIME_PAY = 100;
+const STORE_RACE_FEE = 200;
+
+function beforeRaceDeadline(s){
+  // 七月周六已过截止日，八月周六即比赛日。最后机会都是第四周周五。
+  return s.week < 4 || (s.week === 4 && s.dayOfWeek <= 5);
+}
+
+function canSignUpForRace(s){
+  return beforeRaceDeadline(s) && !s.storeRaceEnrolled && !s.storeRacePlayed && s.money >= STORE_RACE_FEE;
+}
+
+function canWorship(s){
+  return !s.worshipedToday && s.energy >= 1;
+}
+
+function dailyNpcChoices(s){
+  return [
+    ['haidi', '海底', '💙'], ['duorou', '多肉', '🧡'],
+    ['ligong', '李工', '💜'], ['shalaxi', '青嶙', '💜']
+  ].map(([key, name, icon])=>{
+    const opt = {text:icon + ' 去找' + name, enabledIf:st=>st.energy >= 1};
+    return s.npcMetToday[key]
+      ? {...opt, next:'p2_9_busy', energyDelta:-1, mark:{__busyNpcName:name}}
+      : {...opt, next:'p2_9_' + key};
+  });
+}
+
 const Scenes = {
 
 /* ===== PROLOGUE: P0 - 序章 ===== */
@@ -225,13 +255,13 @@ p2_1:{
   speaker:'narration', onEnter:'startChapter2',
   text:'伴随着闹钟响起，又是平常的一天开始了，但似乎一切又已经不平常。\n你伸手去拍那个复古的机械结构闹钟，却仿佛是在拍棋钟，恍惚间愣了愣神。坐到餐桌旁，你把鸡蛋磕在桌子上，又仿佛听见了骰子磕在骰盘里来回滚动的声音。\n\n面前粥碗和菜盘不够规整，你怎么看怎么觉得别扭，仿佛是被挪动过了的地形必须复位，而你最忍不了的，是忍不住想去对面盘子里夹咸菜，仿佛那是你对手占领的部署区——你，现在、立刻、马上，就得占领那里，完成你抽到的任务。\n\n出门，地铁，你在闸门关闭前最后一秒跑了进去，你下意识掏出背包中的雨伞空挥了两下。突然间，你忍不住笑出声来，是啊，你"冲锋"成功了，现在必须发起"近战"，碾碎他们！\n\n你感受到一股暖意，一份热忱，一阵燥热，你不知道那是什么，但你知道——你必须赶往锤店。\n\n【锤瘾】已解锁',
   choices:[
-    {text:'谋生（去上班）', next:'p2_2'}
+    {text:'谋生（去上班，¥+' + WORK_PAY + '）', next:'p2_2'}
   ]
 },
 
 /* P2-2: 下班后到达俱乐部 */
 p2_2:{
-  bg:'interior', speaker:'narration', money:200,
+  bg:'interior', speaker:'narration', money:WORK_PAY,
   text:'等这一天都结束了，你拖着疲惫的身体来到"达米拉多"，打开冰箱，一瓶可乐的冰凉直冲你的胸膛，清凉的冷气也吹过你的面颊，让你振作起来！\n\n几个目光看向你，然后各自忙回手头的事情。',
   next:'p2_2b'
 },
@@ -250,7 +280,8 @@ p2_3:{
     {text:'📃 城市模型展将于8月初举办', next:'p2_5'},
     {text:'📃 战锤Cos小组成立', next:'p2_6'},
     {text:'📃 战锤同人游戏筹备中（急招原画师）', next:'p2_7'},
-    {text:'我知道我该干什么了', next:'p2_8'}
+    {text:'我知道我该干什么了', next:'p2_8'},
+    {text:'关于传单上的事，你有些想法', next:'p2_flyer_npcs', enabledIf:s=>s.revisitingPosters}
   ]
 },
 
@@ -301,40 +332,34 @@ p2_9_1:{
   bg:'interior', label:'达米拉多', speaker:'narration',
   textFn:(s)=>{
     const mon = (s.month === 'august') ? '八月' : '七月';
-    return '【' + mon + '·第' + s.week + '周·' + weekdayName(s.dayOfWeek) + '】\n体力：' + '❤️'.repeat(s.energy) + '🖤'.repeat(Math.max(0,s.maxEnergy-s.energy)) + '　资金：¥' + s.money + '　锤瘾：' + s.addiction + '\n\n今天要干什么？';
+    const signup = s.storeRaceEnrolled ? '本月店赛已报名。'
+      : beforeRaceDeadline(s) ? '店赛报名费 ¥' + STORE_RACE_FEE + '，第四周周五截止。' : '本月店赛报名已截止。';
+    return '【' + mon + '·第' + s.week + '周·' + weekdayName(s.dayOfWeek) + '】\n体力：' + '❤️'.repeat(s.energy) + '🖤'.repeat(Math.max(0,s.maxEnergy-s.energy)) + '　资金：¥' + s.money + '　锤瘾：' + s.addiction + '\n' + signup + '\n\n今天要干什么？';
   },
   choicesFn:(s)=>{
     const list = [];
     const hub = 'p2_9_1';
-    list.push({
-      text:(s.worshipedToday?'🎲 已朝拜过骰神':'🎲 拜一拜骰神') + (s.dailyReroll>0?'（今日已获重投）':''),
-      next:'p2_9_2',
-      enabledIf:st=>!st.worshipedToday
-    });
+    list.push({text:'🎲 拜一拜骰神（体力 -1）', next:'p2_9_2', enabledIf:canWorship});
     list.push({text:'🛒 购物（打开商城）', action:'openShop', next:hub});
-    if(!s.storeRaceEnrolled && s.week <= 4){
-      const raceLabel = (s.month === 'august') ? '📝 报名8月店赛（¥200）' : '📝 报名7月店赛（¥200）';
-      list.push({text:raceLabel, action:'signupRace', next:hub, enabledIf:st=>st.money>=200 && !st.storeRaceEnrolled});
+    if(canSignUpForRace(s)){
+      const raceLabel = '📝 报名' + (s.month === 'august' ? '8' : '7') + '月店赛（¥' + STORE_RACE_FEE + '）';
+      list.push({text:raceLabel, action:'signupRace', next:hub, enabledIf:canSignUpForRace});
     }
-    // NPC：未交谈→主线；本日已见→「很忙」分支（体力-1）
-    const npcOpt = (label, key, scene)=>{
-      if(s.npcMetToday[key]){
-        list.push({text:label, next:'p2_9_busy', energyDelta:-1, mark:{__busyNpcName:({haidi:'海底',duorou:'多肉',ligong:'李工',shalaxi:'青嶙'}[key])}, enabledIf:st=>st.energy>=1});
-      } else {
-        list.push({text:label, next:scene, enabledIf:st=>st.energy>=1});
-      }
-    };
-    npcOpt('💙 去找海底', 'haidi', 'p2_9_haidi');
-    npcOpt('🧡 去找多肉', 'duorou', 'p2_9_duorou');
-    npcOpt('💜 去找李工', 'ligong', 'p2_9_ligong');
-    npcOpt('💜 去找青嶙', 'shalaxi', 'p2_9_shalaxi');
+    list.push(...dailyNpcChoices(s));
     list.push({text:'⚔️ 在店里随机匹配', next:'p2_9_battle', enabledIf:st=>st.energy>=1 && !st.battleToday});
     list.push({text:'👀 远处似乎有些热闹', action:'dailyEvent', enabledIf:st=>st.energy>=1 && !st.eventToday});
     list.push({text:'🍜 和大家聚餐', next:'p2_9_4', enabledIf:st=>!st.ateToday});
-    list.push({text:'📋 看看角落的海报', next:'p2_3'});
+    list.push({text:'📋 看看角落的海报', next:'p2_3', mark:{revisitingPosters:true}});
     list.push({text:'🌙 意满离，今天可以回家了', next:'p2_9_5'});
     return list;
   }
+},
+
+/* P2-4-1 / P3-2-3：重看传单时也能找人，保留日常菜单的四个直达入口。 */
+p2_flyer_npcs:{
+  bg:'interior', speaker:'narration',
+  textFn:s=>s.energy ? '关于传单上的事，你有些想法。想去找谁聊聊？' : '今天已经没体力了，改天再找大家聊聊吧。',
+  choicesFn:s=>[...dailyNpcChoices(s), {text:'回到店里', next:'p2_9_1'}]
 },
 
 /* P2-4-2: NPC 本日已见过 → 很忙 */
@@ -347,9 +372,8 @@ p2_9_busy:{
 /* P2-9-2: 拜骰神 */
 p2_9_2:{
   bg:'interior', speaker:'narration',
-  energyDelta:-1,
   onEnter:'worshipDiceGod',
-  text:'你双手合十拜了拜门口那尊丑丑的小雕像，满心希望命运的天平向你倾斜。\n\n（体力 -1，获得【每日一次的重投】）',
+  text:'你双手合十拜了拜门口那尊丑丑的小雕像，满心希望命运的天平向你倾斜。\n\n（体力 -1，计谋 +1，获得一次当日重投）',
   next:'p2_9_1'
 },
 
@@ -468,19 +492,19 @@ p2_9_6:{
   bg:'exterior', label:'工作日', speaker:'narration',
   textFn:(s)=>'【第' + s.week + '周·' + weekdayName(s.dayOfWeek) + '】\n忙了一天，你打算——',
   choices:[
-    {text:'加班（¥+300）', next:'p2_9_7'},
-    {text:'去锤店（¥+200）', next:'p2_9_8'}
+    {text:'加班（¥+' + OVERTIME_PAY + '）', next:'p2_9_7'},
+    {text:'去锤店（¥+' + WORK_PAY + '）', next:'p2_9_8'}
   ]
 },
 p2_9_7:{
-  bg:'night', speaker:'narration', money:300, addiction:1,
+  bg:'night', speaker:'narration', money:OVERTIME_PAY, addiction:1,
   text:'玩锤的事就留到下次吧！你在办公室里对着屏幕熬到深夜，钱包鼓了一点，锤瘾也涨了一点。',
   choices:[
     {text:'一头栽进被窝', action:'nextDay'}
   ]
 },
 p2_9_8:{
-  bg:'interior', speaker:'narration', money:200,
+  bg:'interior', speaker:'narration', money:s=>s.dayOfWeek <= 5 && !s.isHoliday ? WORK_PAY : 0,
   text:'你来到达米拉多。老熟人们招呼你："来啦？"',
   next:'p2_9_1'
 },
@@ -493,8 +517,8 @@ p2_9_10:{
   bg:'exterior', label:'工作日 · 第四周', speaker:'narration',
   textFn:(s)=>'【第' + s.week + '周·' + weekdayName(s.dayOfWeek) + '】\n忙了一天，你记起 7 月店赛快临近了，' + (s.storeRaceEnrolled?'你已经报了名，':'如果还没报名的话，你得赶紧报名了！') + '你打算——',
   choices:[
-    {text:'加班（¥+300）', next:'p2_9_7'},
-    {text:'去锤店（¥+200）', next:'p2_9_8'}
+    {text:'加班（¥+' + OVERTIME_PAY + '）', next:'p2_9_7'},
+    {text:'去锤店（¥+' + WORK_PAY + '）', next:'p2_9_8'}
   ]
 },
 p2_9_11:{
@@ -657,6 +681,8 @@ p3_1_5:{
   next:'p3_1_6'
 },
 p3_1_6:{
+  // 从七月尾声快进会直接落到这个选项，正常阅读时 startChapter3 已初始化。
+  onEnter:'startChapter3',
   bg:'interior', speaker:'narration',
   text:'你还记得这个月的活动：\n\n【第一周周日】城市模型展——如果你的精涂模型已经准备好了，你可以参赛；\n【本周起】Cos小组准备舞台剧，会从这周一开始排练；\n【第四周周六】八月店赛（为避开联赛而提前）；\n【第四周周日】城市联赛选拔赛将在汇展中心举办。\n\n如果还没有拿到店赛的优胜推荐资格，八月的店赛将是最后的机会。',
   choices:[
@@ -669,19 +695,19 @@ p3_2:{
   bg:'exterior', label:'八月·工作日', speaker:'narration',
   textFn:(s)=>'【八月·第' + s.week + '周·' + weekdayName(s.dayOfWeek) + '】\n今天是工作日，你打算——',
   choices:[
-    {text:'忙完赚外快（¥+300）', next:'p3_2_1'},
-    {text:'忙完就去俱乐部（¥+200）', next:'p3_2_go'}
+    {text:'忙完赚外快（¥+' + OVERTIME_PAY + '）', next:'p3_2_1'},
+    {text:'忙完就去俱乐部（¥+' + WORK_PAY + '）', next:'p3_2_go'}
   ]
 },
 p3_2_1:{
-  bg:'night', speaker:'narration', money:300, addiction:1,
+  bg:'night', speaker:'narration', money:OVERTIME_PAY, addiction:1,
   text:'加班或者去打工，总之你多赚了点外快。玩锤的事就留到下次吧！',
   choices:[
     {text:'一头栽进被窝', action:'nextDay'}
   ]
 },
 p3_2_go:{
-  bg:'interior', speaker:'narration', money:200,
+  bg:'interior', speaker:'narration', money:WORK_PAY,
   text:'你来到达米拉多。',
   next:'p2_9_1'
 },
@@ -698,8 +724,8 @@ p3_5:{
   bg:'exterior', label:'八月·周五', speaker:'narration',
   text:'为了避开城市联赛，这次的店赛提前了——明天就是店赛日了，无论是否要参加，都有一场好戏要看。',
   choices:[
-    {text:'忙完赚外快（¥+300）', next:'p3_2_1'},
-    {text:'忙完就去俱乐部（¥+200）', next:'p3_2_go'}
+    {text:'忙完赚外快（¥+' + OVERTIME_PAY + '）', next:'p3_2_1'},
+    {text:'忙完就去俱乐部（¥+' + WORK_PAY + '）', next:'p3_2_go'}
   ]
 },
 
@@ -997,29 +1023,27 @@ p3_end_precious2:{
 },
 
 /* ============================================================
- * ===================== CHAPTER 4 占位 ========================
+ * 第四章入口（沿用旧存档的场景名，后续见 chapter4.js）
  * ============================================================ */
 p4_1:{
+  gpDay:0, flags:{gpRole:'player'},
   bg:'exterior', label:'第四章', labelSub:'城市联赛',
   speaker:'narration',
   text:'城市联赛。\n全称是：战锤40K中国北方地区城市联赛。\n\n与以往的店赛完全不一样——每两桌一个固定裁判，还有主裁判全场巡场。强制战备级涂装，查改装，查翻模，不允许指代，赛前严查军表合法性。全场强制棋钟计时，每一次移动、每一次投骰都没有重来的机会。\n\n这里汇聚的全是圈内经验老道的对手，奖品丰厚，而最诱人也最沉重的赌注，是晋级国际大赛的名额。',
-  next:'p4_2'
+  next:'p4_eve'
 },
 p4_2:{
+  gpDay:1,
   bg:'exterior', speaker:'narration',
   text:'车朝着赛场行驶，你的手反复摩挲着军箱扣带，心脏跳得比往常任何一次约局都重。窗外的街景向后掠过，你暗自告诫自己：不要急躁，每一个决策都要在按下棋钟之前想清楚。\n\n这是 41 千年里一场严肃的征伐——没有悔棋，没有宽恕，骰子掷出的结果、时钟跳动的数字，就是战场上唯一的律令。',
-  next:'p4_tbc'
+  next:'p4_checkin'
 },
 p4_spectate:{
+  gpDay:1, flags:{gpRole:'staff'},
   bg:'exterior', label:'第四章', labelSub:'旁观席',
   speaker:'narration',
   text:'虽然现场隔离，禁止进入赛场，但是会有焦点桌的大屏幕现场直播和解说。难得能看到强者之战——这会就算是死也会值回票价呀！\n\n你在观众席找了个位置坐下，目光越过玻璃与屏幕，落在那些你认识或不认识的指挥官身上。',
-  next:'p4_tbc'
-},
-p4_tbc:{
-  bg:'ending', type:'ENDING',
-  title:'未完待续',
-  text:'城市联赛的硝烟才刚刚升起。\n\n对局、名次、与宿敌的再度交锋——这些故事，将在后续篇章中展开。\n\n—— 第四章 · 未完待续 ——'
+  next:'p4_staff'
 },
 
 /* ============================================================
