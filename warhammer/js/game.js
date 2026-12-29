@@ -65,11 +65,13 @@ const State = {
   money:0,                   // 资金
   purchases:{},              // 商城商品名 → 已购件数
   addiction:0,               // 锤瘾
+  hobbyToday:false,          // 已完成当天的战锤活动，睡觉时不再涨锤瘾
   dayOfWeek:1,               // 1=周一 … 7=周日
   isHoliday:false,           // 剧情日历明确标注的假日，普通周日不算
   chargeCount:0,             // 累计"冲锋结果12"次数 → 恐虐
   moraleCount:0,             // 累计"士气结果2"次数 → 大角鼠
-  heresyCount:0,             // 累计"离经叛道发言"次数 → 大角鼠
+  moraleRollToday:0,         // 士气骰面，不含任何加值，0 表示尚未检定
+  heresyCount:0,             // 离经叛道发言，独立于士气检定
   dailyReroll:0,             // 骰神朝拜后获得，每日可重投
   npcMetToday:{haidi:false, duorou:false, ligong:false, shalaxi:false},
   revisitingPosters:false,
@@ -122,6 +124,7 @@ const Chars = {
 ======================================== */
 const $ = id => document.getElementById(id);
 let currentSceneId = null;
+let dialoguePage = 0;
 let sceneVersion = 0;
 let autoTimer = null;
 let waitingForModal = false;
@@ -165,7 +168,8 @@ function canAdvance(){
 function scheduleAutoAdvance(){
   clearTimeout(autoTimer);
   if(State.autoMode && !State.typing && canAdvance() && $('dialogue-box').classList.contains('show')){
-    autoTimer = afterScene(advance, 1500);
+    const pause = Scenes[currentSceneId]?.pages ? Math.max(2200, State.currentText.length * 45) : 1500;
+    autoTimer = afterScene(advance, pause);
   }
 }
 
@@ -247,11 +251,12 @@ function skipTypewriter(){
   return true;
 }
 
-function renderScene(id, restoring=false){
+function renderScene(id, restoring=false, page=0){
   const sc = Scenes[id];
   if(!sc) return;
   leaveScene();
   currentSceneId = id;
+  dialoguePage = Number.isInteger(page) && page >= 0 && page < sc.pages?.length ? page : 0;
   $('game').classList.toggle('grand-prix', sc.gpDay != null || !!sc.epilogue);
   // 进入戒指剧情后资金已经判定，不允许再从顶栏花掉这笔钱。
   $('btn-shop').disabled = id === 'p3_end_precious' || !!sc.type || sc.gpDay != null;
@@ -274,7 +279,7 @@ function renderScene(id, restoring=false){
   if(sc.gpDay != null) setGrandPrixDay(sc.gpDay);
 
   // Resolve dynamic text / choices for this render
-  const scText = sc.textFn ? sc.textFn(State) : (sc.text || '');
+  const scText = sc.pages?.[dialoguePage] ?? (sc.textFn ? sc.textFn(State) : sc.text || '');
   let scChoices = sc.choicesFn ? sc.choicesFn(State) : sc.choices;
   if(Array.isArray(scChoices)){
     scChoices = scChoices.filter(c => !c.enabledIf || c.enabledIf(State));
@@ -336,18 +341,24 @@ function renderScene(id, restoring=false){
   // Dialogue
   $('dialogue-box').classList.add('show');
 
-  // 弹窗预告期间也不能抢先翻页。旧存档中已结算的涂装不可再领。
-  const paint = sc.qte && !State.modelQuality;
-  if(sc.showYaoImage || sc.showKidsImage || paint){
+  // 图片弹窗预告期间也不能抢先翻页。涂装则等玩家读完教程。
+  if(sc.showYaoImage || sc.showKidsImage){
     waitingForModal = true;
     afterScene(()=>{
       waitingForModal = false;
-      if(paint) openPaintQTE();
-      else $(sc.showYaoImage ? 'yao-image-modal' : 'kids-image-modal').classList.add('show');
+      $(sc.showYaoImage ? 'yao-image-modal' : 'kids-image-modal').classList.add('show');
     }, 800);
   }
 
   __pendingChoices = scChoices || null;
+  showDialogue(sc, scText);
+}
+
+// 翻页只更新对白，不能重新执行场景的奖励、入场事件或随机判定。
+function showDialogue(sc, scText){
+  clearTimeout(autoTimer);
+  const progress = sc.pages ? (dialoguePage + 1) + ' / ' + sc.pages.length + '　' : '';
+  $('click-hint').textContent = progress + '▼ 点击继续';
   const txt = scText.replace(/\{money\}/g, State.money)
              .replace(/\{week\}/g, State.week)
              .replace(/\{day\}/g, State.day)
@@ -391,6 +402,7 @@ function applySceneEffects(sc){
     }
     updateHUD();
   }
+  if(sc.hobby) satisfyHobby();
 }
 
 function weekdayName(d){
@@ -411,15 +423,25 @@ function showChoices(choices){
   $('scene-label').classList.remove('show');
   $('affinity-popup').classList.remove('show');
   const layer = $('choices-layer');
+  const version = sceneVersion;
   layer.innerHTML = '';
   layer.scrollTop = 0;
-  choices.forEach((c, i)=>{
-    const btn = document.createElement('div');
-    btn.className = 'choice-btn';
-    btn.innerHTML = c.text + (c.hint?'<br><span style="font-size:12px;color:var(--dim);margin-top:4px;display:block">'+c.hint+'</span>':'');
+  layer.classList.toggle('with-visits', choices.some(c=>c.visit));
+  choices.forEach(c=>{
+    const btn = document.createElement(c.visit ? 'button' : 'div');
+    if(c.visit){
+      const reason = visitBlockReason(State, c.visit);
+      btn.type = 'button';
+      btn.className = 'choice-btn visit-choice';
+      btn.disabled = !!reason;
+      btn.innerHTML = c.text + '<span class="visit-status">' + (reason || '体力 -1') + '</span>';
+    } else {
+      btn.className = 'choice-btn';
+      btn.innerHTML = c.text + (c.hint?'<br><span style="font-size:12px;color:var(--dim);margin-top:4px;display:block">'+c.hint+'</span>':'');
+    }
     btn.onclick = (e)=>{
       e.stopPropagation();
-      if(!layer.classList.contains('show')) return;
+      if(version !== sceneVersion || !layer.classList.contains('show')) return;
       makeChoice(c);
     };
     layer.appendChild(btn);
@@ -429,6 +451,7 @@ function showChoices(choices){
 
 function makeChoice(choice){
   if(!canAdvance() || (choice.enabledIf && !choice.enabledIf(State))) return;
+  if(choice.visit && visitBlockReason(State, choice.visit)) return;
   $('choices-layer').classList.remove('show');
   afterScene(()=>$('choices-layer').innerHTML='', 300);
 
@@ -474,14 +497,11 @@ function makeChoice(choice){
     updateHUD();
   }
 
-  // Chapter 2: choice-level money/addiction/energy/counters
+  // Chapter 2: choice-level money/energy/counters
   if(typeof choice.money === 'number' && choice.money !== 0){
     State.money += choice.money; showMoneyPopup(choice.money); updateHUD();
   }
-  if(typeof choice.addiction === 'number' && choice.addiction !== 0){
-    State.addiction += choice.addiction; showAttributePopup('addiction', choice.addiction);
-    updateHUD();
-  }
+  if(choice.hobby) satisfyHobby();
   if(typeof choice.energyDelta === 'number' && choice.energyDelta !== 0){
     State.energy = Math.max(0, Math.min(State.maxEnergy, State.energy + choice.energyDelta));
     showAttributePopup('energy', choice.energyDelta);
@@ -595,23 +615,39 @@ function resetDailyBonuses(isHoliday=false){
   State.isHoliday = isHoliday;
   State.worshipedToday = false;
   State.dailyReroll = 0;
+  State.hobbyToday = false;
+  State.moraleRollToday = 0;
+}
+
+function satisfyHobby(){
+  State.hobbyToday = true;
+  if(!State.addiction) return;
+  showAttributePopup('addiction', -State.addiction);
+  State.addiction = 0;
+  updateHUD();
+}
+
+function hasBlessing(s){
+  return s.khorneBlessed || s.hornedRatBlessed || s.slaneeshBlessed || s.tzeentchBlessed;
+}
+
+function nightlyBlessing(){
+  if(hasBlessing(State)) return null;
+  const shown = State.cutsceneShown;
+  if(!shown.khorne && State.chargeCount >= 3) return 'khorne';
+  if(!shown.hornedrat && State.moraleRollToday === 2 && State.moraleCount >= 3) return 'hornedrat';
+  const liked = [State.haidi, State.duorou, State.ligong, State.shalaxi].filter(n=>n >= 3);
+  if(!shown.slaneesh && liked.length >= 3) return 'slaneesh';
+  return null;
 }
 
 function endDay(){
-  // 加班页已经在进入时结算锤瘾，睡觉时仅补算进店的那一天。
-  if(!Scenes[currentSceneId]?.addiction){
+  // 加班已在入场时结算。当天尽过兴，就不在睡觉时再涨一次。
+  if(!State.hobbyToday && !Scenes[currentSceneId]?.addiction){
     State.addiction += 1;
     showAttributePopup('addiction', 1);
   }
-  // Blessings check (only trigger cutscene once each)
-  const blessings = [];
-  if(!State.cutsceneShown.khorne && !State.khorneBlessed && State.chargeCount >= 3) blessings.push('khorne');
-  if(!State.cutsceneShown.hornedrat && !State.hornedRatBlessed && (State.moraleCount >= 3 || State.heresyCount >= 3)) blessings.push('hornedrat');
-  if(!State.cutsceneShown.slaneesh && !State.slaneeshBlessed){
-    const npcs = [State.haidi>=3, State.duorou>=3, State.ligong>=3, State.shalaxi>=3].filter(Boolean).length;
-    if(npcs >= 3) blessings.push('slaneesh');
-  }
-  State.__pendingCutscene = blessings.length > 0 ? blessings[0] : null;
+  State.__pendingCutscene = nightlyBlessing();
   // Time advance
   State.day += 1;
   State.dayOfWeek += 1;
@@ -863,10 +899,9 @@ function raceRoll(){
           won:diff === 0 ? Math.random() < 0.5 : diff > 0
         };
       }
-      // Count story flags: 冲锋结果12 / 士气结果2
+      // 赛场的对抗总点数不是士气检定。
       const myTotal = Race.myDice[0]+Race.myDice[1];
       if(myTotal === 12){ State.chargeCount += 1; showAttributePopup('冲锋12', 1); }
-      if(myTotal === 2){ State.moraleCount += 1; showAttributePopup('士气2', 1); }
       saveGame();
       logRace('第 ' + Race.round + ' 轮：你 ' + Race.myDice.join('+') + '(+' + Race.myBonus + ') vs 对手 ' + Race.oppDice.join('+') + (Race.oppBonus?'(+'+Race.oppBonus+')':''));
       updateRaceUI();
@@ -961,6 +996,7 @@ function raceNext(){
 function raceFinish(){
   if(Race.round <= Race.lastRound || !$('race-modal').classList.contains('show')) return;
   $('race-modal').classList.remove('show');
+  satisfyHobby();
   if(Race.gpMatch){
     renderScene(Race.gpMatch.after);
     return;
@@ -1000,13 +1036,21 @@ function runStoreRace(){
   openStoreRaceModal(State.month === 'august' ? 'august' : 'july');
 }
 
+// 匹配用 d6，模型展用 2d6。只看士气骰面，不能把加值或普通比赛的骰点算进去。
+function resolveMorale(raw, bonus=0){
+  State.moraleRollToday = raw;
+  if(raw === 2 && !hasBlessing(State) && !State.cutsceneShown.hornedrat){
+    State.moraleCount = Math.min(3, State.moraleCount + 1);
+  }
+  State.__lastMoraleRoll = raw + bonus + (State.hornedRatBlessed ? 1 : 0);
+  return State.__lastMoraleRoll;
+}
+
 /* 士气测试：2d6 + bonus，默认成功率阈值 7 */
 function runMoraleCheck(choice){
-  const bonus = choice.moraleBonus || 0;
-  const roll = rollD6() + rollD6() + bonus;
+  const roll = resolveMorale(rollD6() + rollD6(), choice.moraleBonus);
   const need = choice.moraleNeed || 7;
   const pass = roll >= need;
-  State.__lastMoraleRoll = roll;
   State.__lastMoralePass = pass;
   showAttributePopup('士气检定 ' + roll + (pass?' ✓':' ✗'), pass?1:-1);
   const nextId = pass ? (choice.nextSuccess || choice.next) : (choice.nextFail || choice.next);
@@ -1026,9 +1070,12 @@ function buyMysteriousRing(){
 function showAttributePopup(attr, val){
   const el = $('affinity-popup'); // reuse same popup element
   const labels = {intellect:'计谋(CP)', aesthetic:'审美', luck:'运气', paintSkill:'涂装技术', dailyDiceMod:'每日骰运', tp:'TP好感', addiction:'锤瘾', energy:'体力'};
+  const blessings = {khorneBlessed:'恐虐', hornedRatBlessed:'大角鼠', slaneeshBlessed:'色孽'};
   const sign = val>0?'+':'';
-  el.innerHTML = '⚜️ ' + (labels[attr] || attr) + ' ' + sign + val;
-  el.style.color = val>0 ? '#c5a059' : '#666';
+  const relieved = attr === 'addiction' && val < 0;
+  el.textContent = '⚜️ ' + (blessings[attr] ? '获得' + blessings[attr] + '赐福'
+    : relieved ? '锤瘾已消除' : (labels[attr] || attr) + ' ' + sign + val);
+  el.style.color = val>0 || relieved ? '#c5a059' : '#666';
   el.classList.add('show');
   setTimeout(()=>el.classList.remove('show'), 1200);
 }
@@ -1116,14 +1163,28 @@ function getNextSceneId(id){
 }
 
 // Advance dialogue
-function advance(){
+function advance(skipPages=false){
   if(!canAdvance() || !$('dialogue-box').classList.contains('show')) return;
 
   // Skip typewriter if typing
   if(skipTypewriter()) return;
 
-  // Name input trigger: click on a scene with `nameInput` after typewriter is done
   const curScNI = Scenes[currentSceneId];
+  const pages = curScNI?.pages;
+  if(pages && dialoguePage + 1 < pages.length){
+    dialoguePage = skipPages ? pages.length - 1 : dialoguePage + 1;
+    showDialogue(curScNI, pages[dialoguePage]);
+    saveGame();
+    if(!skipPages) return;
+    skipTypewriter();
+  }
+
+  if(curScNI?.qte && !State.modelQuality){
+    openPaintQTE();
+    return;
+  }
+
+  // 输入名字和显示选项都在最后一页之后。
   if(curScNI && curScNI.nameInput && !State.hasNamed){
     $('name-input-screen').classList.remove('hidden');
     $('player-name-input').focus();
@@ -1266,6 +1327,7 @@ function showEnding(sc){
 function saveGame(){
   const data = {
     scene: State.randomReturnTo || currentSceneId,
+    dialoguePage: State.randomReturnTo ? 0 : dialoguePage,
     player: State.player,
     hasNamed: State.hasNamed,
     __lastMoraleRoll: State.__lastMoraleRoll,
@@ -1301,10 +1363,12 @@ function saveGame(){
     money: State.money,
     purchases: State.purchases,
     addiction: State.addiction,
+    hobbyToday: State.hobbyToday,
     dayOfWeek: State.dayOfWeek,
     isHoliday: State.isHoliday,
     chargeCount: State.chargeCount,
     moraleCount: State.moraleCount,
+    moraleRollToday: State.moraleRollToday,
     heresyCount: State.heresyCount,
     dailyReroll: State.dailyReroll,
     npcMetToday: State.npcMetToday,
@@ -1481,13 +1545,18 @@ function continueGame(){
   State.dayOfWeek = data.dayOfWeek || 1;
   State.isHoliday = data.isHoliday === true;
   State.chargeCount = data.chargeCount || 0;
-  State.moraleCount = data.moraleCount || 0;
+  // 旧档把士气 1 点和比赛点数也混入计数，无法区分来源。已作出的赐福选择照常保留。
+  State.moraleRollToday = data.moraleRollToday || 0;
+  State.moraleCount = data.moraleRollToday == null ? 0 : data.moraleCount || 0;
   State.heresyCount = data.heresyCount || 0;
   State.dailyReroll = data.dailyReroll || 0;
   State.npcMetToday = data.npcMetToday || {haidi:false, duorou:false, ligong:false, shalaxi:false};
   State.revisitingPosters = !!data.revisitingPosters;
   State.ateToday = !!data.ateToday;
   State.battleToday = !!data.battleToday;
+  State.hobbyToday = data.hobbyToday ?? (State.ateToday || State.battleToday ||
+    Object.values(State.npcMetToday).some(Boolean) || !!Scenes[data.scene]?.hobby);
+  if(State.hobbyToday) State.addiction = 0;
   State.eventToday = !!data.eventToday;
   State.storeRaceEnrolled = !!data.storeRaceEnrolled;
   State.storeRaceRank = data.storeRaceRank || null;
@@ -1511,8 +1580,16 @@ function continueGame(){
   $('title-screen').classList.add('hidden');
   $('name-input-screen').classList.add('hidden');
   let scene = data.scene;
+  // 旧档可能正停在已拒绝或与现有赐福冲突的选择页。这时日期已经推进过了。
+  const offer = /^p2_cs_(khorne|hornedrat|slaneesh)$/.exec(scene)?.[1];
+  if(offer && (hasBlessing(State) || State.cutsceneShown[offer] ||
+      (offer === 'hornedrat' && State.moraleCount < 3))){
+    scene = getNextDaySceneId();
+    renderScene(scene);
+    return;
+  }
   if(scene === 'p4_tbc') scene = [4,5].includes(State.chapter3Ending) ? 'p4_spectate' : 'p4_1';
-  renderScene(scene && scene.startsWith('re_') ? 'c1_choice' : scene, true);
+  renderScene(scene && scene.startsWith('re_') ? 'c1_choice' : scene, true, data.dialoguePage);
   const saved = data.storeRaceProgress;
   if(saved && Scenes[scene]?.choices?.some(c=>c.action==='storeRace') &&
       [1,2,3,4].includes(saved.round) && [saved.myDice,saved.oppDice,saved.myLocked].every(a=>Array.isArray(a) && a.length===2)){
@@ -1801,8 +1878,9 @@ function skipToNextChoice(){
   while(!seen.has(id)){
     seen.add(id);
     const sc = Scenes[id];
-    if(sc.choices || sc.choicesFn || sc.endingCheck || sc.type || (sc.nameInput && !State.hasNamed)){
-      if(id === currentSceneId) advance();
+    if(sc.choices || sc.choicesFn || sc.endingCheck || sc.type ||
+       (sc.nameInput && !State.hasNamed) || (sc.qte && !State.modelQuality)){
+      if(id === currentSceneId) advance(true);
       break;
     }
     const next = sc.encounterOutro ? takeEncounterReturn() : getNextSceneId(id);
@@ -1811,7 +1889,7 @@ function skipToNextChoice(){
     id = next;
     // 大奖赛跨日的纯对白也要同步日期；奖励与互动必须在对应场景结算。
     if(dest.gpDay != null && dest.gpDay !== sc.gpDay) setGrandPrixDay(dest.gpDay);
-    if(dest.onEnter || dest.flags || dest.money || dest.addiction || dest.energyDelta ||
+    if(dest.onEnter || dest.flags || dest.money || dest.addiction || dest.hobby || dest.energyDelta ||
        dest.affinity || dest.attributes || dest.showYaoImage || dest.showKidsImage ||
        dest.qte) break;
   }
@@ -1919,6 +1997,7 @@ function startChapter3(){
 
 /* 模型展结束后跳到八月第2周周一 */
 function finishExpoDay(){
+  State.__pendingCutscene = nightlyBlessing();
   State.week = 2;
   State.dayOfWeek = 1;
   State.day += 1;
@@ -1930,7 +2009,7 @@ function finishExpoDay(){
   State.maxEnergy = 2;
   State.energy = 2;
   updateHUD();
-  goToScene('p3_2', 300);
+  goToScene(getNextDaySceneId(), 300);
 }
 
 /* 顶栏和日常共用同一次扣费与奖励，进入场景时不再另扣体力。 */
@@ -1960,16 +2039,16 @@ function runDinner(){
   State.money = Math.max(0, State.money - cost);
   showMoneyPopup(-cost);
   State.ateToday = true;
+  satisfyHobby();
   updateHUD();
 }
 
 /* Chapter 2 onEnter: 随机对战 P2-9-battle */
 function runRandomBattle(){
   // 冲锋掷 2d6，士气掷 d6
-  const charge = (Math.floor(Math.random()*6)+1) + (Math.floor(Math.random()*6)+1);
-  const morale = Math.floor(Math.random()*6)+1;
+  const charge = rollD6() + rollD6();
+  resolveMorale(rollD6());
   if(charge === 12){ State.chargeCount += 1; showAttributePopup('冲锋12', 1); }
-  if(morale === 2 || morale === 1){ State.moraleCount += 1; showAttributePopup('士气崩', 1); }
   const win = Math.random() < 0.5 + Math.min(0.3, State.intellect*0.03);
   if(win){
     State.intellect += 1; showAttributePopup('intellect', 1);
@@ -1977,6 +2056,7 @@ function runRandomBattle(){
     State.paintSkill += 1; showAttributePopup('paintSkill', 1);
   }
   State.battleToday = true;
+  satisfyHobby();
   updateHUD();
 }
 
